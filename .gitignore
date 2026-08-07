@@ -1,0 +1,17 @@
+# Local runtime logs
+*.log
+local-server*.log
+
+# Local editor/assistant state
+.vscode/
+.agents/
+.git_invalid_backup_*/
+
+# Dependencies and temporary files
+node_modules/
+.env
+.env.*
+*.tmp
+
+# Raw import workbook; website uses Spreadsheet/Apps Script and data.json fallback.
+Srikandii.xlsx
