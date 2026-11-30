@@ -20,9 +20,13 @@ const Dashboard = {
   statsStartMonth: "",
   statsEndMonth: "",
   koordinasiSearchQuery: "",
+  cariSuratQuery: "",
+  staffTaskFilter: "todo",
   syncProgressTimers: [],
   currentView: "dashboard",
   session: null,
+  syncInProgress: false,
+  savingSrikandiToken: false,
 
   async init() {
     const session = await this.readSession();
@@ -36,6 +40,31 @@ const Dashboard = {
     this.setupAdminActions();
     this.setLoading("Memuat data surat...");
     const renderedCache = this.renderCachedDashboard();
+    if (renderedCache && typeof DataLoader !== "undefined" && DataLoader.isAppsScriptEnabled()) {
+      DataLoader.sourceMeta = {
+        ...DataLoader.getSourceMeta(),
+        error: "Memuat pembaruan dari Apps Script"
+      };
+      this.updateSourceStatus();
+    }
+
+    if (this.session?.localFallback) {
+      if (!renderedCache) {
+        this.setErrorState(
+          "Data lokal belum tersedia",
+          "Apps Script belum bisa dihubungi dan cache browser belum tersedia. Buka ulang dari server lokal atau pastikan data/data.json ada."
+        );
+        return;
+      }
+      DataLoader.sourceMeta = {
+        ...DataLoader.getSourceMeta(),
+        source: "Data lokal/cache",
+        loadedAt: DataLoader.getSourceMeta().loadedAt || new Date().toISOString(),
+        error: "Mode lokal: Apps Script belum tersambung"
+      };
+      this.updateSourceStatus();
+      return;
+    }
 
     try {
       await DataLoader.loadData();
@@ -47,7 +76,8 @@ const Dashboard = {
         window.location.href = "index.html";
         return;
       }
-      if (renderedCache) {
+      const fallbackRendered = renderedCache || this.renderCachedDashboard();
+      if (fallbackRendered) {
         DataLoader.sourceMeta = {
           ...DataLoader.getSourceMeta(),
           error: "Data terbaru belum bisa dimuat"
@@ -63,17 +93,19 @@ const Dashboard = {
   },
 
   renderCachedDashboard() {
-    const cached = DataLoader.readStoredData();
-    if (!cached) return false;
-
-    DataLoader.data = DataLoader.normalizeDataset(cached);
-    DataLoader.sourceMeta = DataLoader.readJson(DataLoader.SOURCE_META_KEY) || {
-      source: "Cache browser",
-      loadedAt: "",
-      error: "Memuat pembaruan"
-    };
-    this.renderLoadedDashboard();
-    return true;
+    try {
+      const cached = DataLoader.readStoredData();
+      if (!cached) return false;
+      DataLoader.data = DataLoader.normalizeDataset(cached);
+      DataLoader.sourceMeta = DataLoader.readJson(DataLoader.SOURCE_META_KEY) || {
+        source: "Cache browser", loadedAt: "", error: "Memuat pembaruan"
+      };
+      this.renderLoadedDashboard();
+      return true;
+    } catch (error) {
+      console.warn("Cached dashboard could not be displayed:", error);
+      return false;
+    }
   },
 
   renderLoadedDashboard() {
@@ -86,7 +118,8 @@ const Dashboard = {
     try {
       const session = JSON.parse(localStorage.getItem("simas_session") || "null");
       if (!session) return null;
-      if (this.canUseSrikandiSync()) {
+      if (session.expiresAt && new Date(session.expiresAt).getTime() <= Date.now()) return null;
+      if (this.canUseSrikandiSync() && !session.localFallback) {
         if (!session.sessionToken) return null;
         if (session.expiresAt && new Date(session.expiresAt).getTime() <= Date.now()) return null;
       }
@@ -129,7 +162,7 @@ const Dashboard = {
   },
 
   canUseSrikandiSync() {
-    return typeof AppScriptClient !== "undefined" && AppScriptClient.isEnabled();
+    return typeof AppScriptClient !== "undefined" && AppScriptClient.isEnabled() && !this.session?.localFallback;
   },
 
   icon(name, className = "icon") {
@@ -203,19 +236,42 @@ const Dashboard = {
     return String(status || "Baru").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
   },
 
+  displayStatusLabel(status) {
+    const raw = String(status || "Baru").trim();
+    const key = DataLoader.normalizeLookup(raw);
+    const configured = DataLoader.getProcessStatuses().find((item) => (
+      DataLoader.normalizeLookup(item.value) === key ||
+      DataLoader.normalizeLookup(item.label) === key
+    ));
+    if (configured) return configured.label;
+    if (key === "belum dikoordinasikan" || key === "belum ada staff") return "Belum Dikoordinasikan";
+    if (key === "dikoordinasikan" || key === "koordinasi" || key === "belum dikerjakan") return "Belum Dikerjakan";
+    if (key === "ditugaskan") return "Tugas Baru";
+    if (key === "proses" || key === "diproses") return "Sedang Diproses";
+    if (key === "proses pending") return "Sedang Diproses/Pending";
+    return raw;
+  },
+
   badge(status) {
-    const label = status || "Baru";
+    const label = this.displayStatusLabel(status || "Baru");
     return `<span class="badge badge-${this.statusClass(label)}">${this.escapeHtml(label)}</span>`;
   },
 
   workflowBadge(surat = {}) {
     const label = surat.assignmentSource === "spreadsheet" && surat.statusWorkflow === "Ditugaskan"
-      ? "Dikoordinasikan"
+      ? "Belum Dikerjakan"
       : surat.statusWorkflow || "Baru";
     return this.badge(label);
   },
 
   readStatusInfo(surat = {}) {
+    if (typeof DataLoader !== "undefined" && typeof DataLoader.getItemReadState === "function") {
+      const readState = DataLoader.getItemReadState(surat, { unknownAsUnread: false });
+      if (readState === true) return { label: "Sudah Dibaca", className: "sudah-dibaca" };
+      if (readState === false) return { label: "Belum Dibaca", className: "belum-dibaca" };
+      return { label: "Tidak Ada Data", className: "empty" };
+    }
+
     const raw = String(surat.statusBaca || "").trim();
     const seenAt = String(surat.tanggalDilihat || "").trim();
     const normalized = raw.toLowerCase();
@@ -228,7 +284,7 @@ const Dashboard = {
     if (["1", "true"].includes(normalized) || compact.includes("sudah") || compact.includes("dibaca") || compact.includes("terbaca") || compact.includes("read") || hasSeenTime) {
       return { label: "Sudah Dibaca", className: "sudah-dibaca" };
     }
-    return { label: "Belum Dibaca", className: "belum-dibaca" };
+    return { label: "Tidak Ada Data", className: "empty" };
   },
 
   readBadge(surat = {}) {
@@ -236,15 +292,248 @@ const Dashboard = {
     return `<span class="badge badge-${info.className}">${this.escapeHtml(info.label)}</span>`;
   },
 
+  readStatusCell(surat = {}) {
+    return `
+      <div class="read-state">
+        ${this.readBadge(surat)}
+        ${surat.tanggalDilihat ? `<span class="read-time">Dilihat ${this.formatDateTime(surat.tanggalDilihat)}</span>` : ""}
+      </div>`;
+  },
+
+  suratTypeLabel(surat = {}) {
+    if (surat.sourceLabel) return surat.sourceLabel;
+    if (surat.hasDisposisi) return "Disposisi Masuk";
+    if (surat.hasKoordinasi) return "Koordinasi Masuk";
+    if (surat.hasLog) return "Log Koordinasi";
+    return "Naskah Surat";
+  },
+
+  suratOriginLine(surat = {}) {
+    const origin = this.suratOriginParts(surat);
+    return [
+      origin.nama,
+      origin.jabatan,
+      origin.instansi
+    ].filter(Boolean).join(" - ") ||
+      this.cleanDisplayValue(surat.asalSurat) ||
+      this.cleanDisplayValue(surat.asalKampus) ||
+      this.cleanDisplayValue(surat.institusi) ||
+      "-";
+  },
+
+  suratProcessStatus(surat = {}) {
+    const directProcess = this.cleanDisplayValue(
+      surat.statusProses ||
+      surat.status_process ||
+      surat.processStatus ||
+      ""
+    );
+    const hasStaff = this.suratHasStaff(surat);
+    if (!directProcess && !hasStaff) {
+      const workflowStatus = surat.statusWorkflow || surat.statusTindakLanjut || surat.status || "";
+      return DataLoader.isFinishedStatus(workflowStatus) ? "Selesai" : "Belum Dikoordinasikan";
+    }
+
+    return this.staffProcessStatus(
+      directProcess ||
+      surat.statusWorkflow ||
+      surat.statusTindakLanjut ||
+      surat.status ||
+      "Belum Dikerjakan",
+      surat
+    );
+  },
+
+  suratProcessSource(surat = {}) {
+    const directProcess = this.cleanDisplayValue(
+      surat.statusProses ||
+      surat.status_process ||
+      surat.processStatus ||
+      ""
+    );
+    if (directProcess) return "WhatsApp";
+
+    return this.staffProcessSource(
+      surat.statusWorkflow ||
+      surat.statusTindakLanjut ||
+      surat.status ||
+      "",
+      surat
+    );
+  },
+
+  renderSuratNaskahCell(surat = {}) {
+    return `
+      <div class="log-naskah-cell surat-naskah-cell">
+        <strong>${this.escapeHtml(this.suratTitle(surat))}</strong>
+        <span>Asal: ${this.escapeHtml(this.suratOriginLine(surat))}</span>
+        <span>Nomor Naskah: ${this.escapeHtml(this.suratNumber(surat))}</span>
+      </div>`;
+  },
+
+  renderProcessStatusCell(surat = {}) {
+    const source = this.suratProcessSource(surat);
+    return `
+      <div class="process-status-cell">
+        ${this.badge(this.suratProcessStatus(surat))}
+        <span>${this.escapeHtml(source === "WhatsApp" ? "Sumber: WhatsApp" : "Sumber: sistem")}</span>
+      </div>`;
+  },
+
+  getBelumDikerjakanProcessCount(items = []) {
+    const data = Array.isArray(items) && items.length ? items : DataLoader.getNaskahSuratList();
+    return data.filter((item) => (
+      this.suratHasStaff(item) &&
+      DataLoader.normalizeLookup(this.displayStatusLabel(this.suratProcessStatus(item))) === "belum dikerjakan"
+    )).length;
+  },
+
+  suratHasStaff(surat = {}) {
+    return Boolean(
+      surat.assignedTo ||
+      (Array.isArray(surat.staffNames) && surat.staffNames.filter(Boolean).length) ||
+      (Array.isArray(surat.recipientDetails) && surat.recipientDetails.filter((item) => item?.nama || item?.name).length)
+    );
+  },
+
+  formatStatusMoment(value, includeTime = false) {
+    const raw = String(value || "").trim();
+    if (!raw || raw === "-") return "";
+
+    const direct = new Date(raw);
+    const parsed = Number.isNaN(direct.getTime()) ? this.parseTimeValue(raw) : direct;
+    if (parsed && !Number.isNaN(parsed.getTime())) {
+      const options = includeTime
+        ? { day: "2-digit", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" }
+        : { day: "2-digit", month: "short", year: "numeric" };
+      return parsed.toLocaleString("id-ID", options);
+    }
+
+    return raw;
+  },
+
+  getKoordinasiLintasStatusRecipients(item = {}) {
+    const lintasRecipients = DataLoader.getKoordinasiLintasRecipients(item);
+    const lintasKeys = new Set(lintasRecipients.map((recipient) => DataLoader.normalizeLookup(recipient.nama)).filter(Boolean));
+    const statusRecipients = DataLoader.getLogRecipientStatuses(item);
+    const filtered = lintasKeys.size
+      ? statusRecipients.filter((recipient) => lintasKeys.has(DataLoader.normalizeLookup(recipient.nama)))
+      : statusRecipients;
+    return filtered.length ? filtered : statusRecipients;
+  },
+
+  latestStatusMoment(values = []) {
+    const valid = values.map((value) => String(value || "").trim()).filter(Boolean);
+    if (!valid.length) return "";
+    return valid
+      .slice()
+      .sort((a, b) => {
+        const aTime = this.parseTimeValue(a)?.getTime() || 0;
+        const bTime = this.parseTimeValue(b)?.getTime() || 0;
+        return bTime - aTime;
+      })[0];
+  },
+
+  getKoordinasiLintasStatusInfo(item = {}) {
+    const recipients = this.getKoordinasiLintasStatusRecipients(item);
+    const recipientReadStates = recipients
+      .map((recipient) => (
+        recipient.tanggalDibaca
+          ? true
+          : DataLoader.getReadState(recipient.isRead)
+      ))
+      .filter((state) => state !== null);
+    const readState = recipientReadStates.some(Boolean)
+      ? true
+      : recipientReadStates.length
+        ? false
+        : DataLoader.getItemReadState(item);
+    const readAt = item.tanggalDilihatRaw || item.tanggalDilihat || this.latestStatusMoment(recipients.map((recipient) => recipient.tanggalDibaca));
+    const isRecipientFinished = (recipient = {}) => (
+      DataLoader.isFinishedStatus(recipient.status) ||
+      Boolean(String(recipient.tanggalSelesai || "").trim())
+    );
+    const finished = recipients.length
+      ? recipients.every(isRecipientFinished)
+      : DataLoader.isFinishedStatus(item.status || item.statusTindakLanjut);
+    const finishAt = this.latestStatusMoment(recipients.map((recipient) => (
+      recipient.tanggalSelesai || (isRecipientFinished(recipient) ? recipient.updatedAt : "")
+    ))) || item.tanggalSelesai || item.tanggal_selesai || "";
+    const readAtText = this.formatStatusMoment(readAt, false);
+    const finishAtText = this.formatStatusMoment(finishAt, true);
+
+    return {
+      read: {
+        tone: readState ? "success" : "danger",
+        label: readState
+          ? `Sudah Dibaca${readAtText ? ` pada ${readAtText}` : ""}`
+          : "Belum Dibaca"
+      },
+      finish: {
+        tone: finished ? "success" : "danger",
+        label: finished
+          ? `Sudah Selesai${finishAtText ? ` pada ${finishAtText}` : ""}`
+          : "Belum Selesai"
+      }
+    };
+  },
+
+  renderKoordinasiLintasStatus(item = {}) {
+    const status = this.getKoordinasiLintasStatusInfo(item);
+    return `
+      <div class="koordinasi-status-stack">
+        <span class="koordinasi-status-pill is-${status.read.tone}">${this.escapeHtml(status.read.label)}</span>
+        <span class="koordinasi-status-pill is-${status.finish.tone}">${this.escapeHtml(status.finish.label)}</span>
+      </div>`;
+  },
+
+  getLogRecipientStatusItems(log = {}) {
+    if (typeof DataLoader !== "undefined" && typeof DataLoader.getLogRecipientStatuses === "function") {
+      return DataLoader.getLogRecipientStatuses(log);
+    }
+    return (log.staffNames || []).map((nama) => ({ nama, status: log.status || "Koordinasi" }));
+  },
+
+  getLogStatusLabels(log = {}) {
+    if (typeof DataLoader !== "undefined" && typeof DataLoader.getLogStatusLabels === "function") {
+      return DataLoader.getLogStatusLabels(log);
+    }
+    return [log.status || "Koordinasi"].filter(Boolean);
+  },
+
+  logRecipientStatusText(log = {}) {
+    const recipients = this.getLogRecipientStatusItems(log);
+    if (!recipients.length) return log.status || "Koordinasi";
+    return recipients
+      .map((item) => `${item.nama || "-"} ${this.displayStatusLabel(item.status || "Koordinasi").toLowerCase()}`)
+      .join(", ");
+  },
+
+  logRecipientStatusHtml(log = {}) {
+    const recipients = this.getLogRecipientStatusItems(log);
+    if (!recipients.length) return this.badge(log.status || "Koordinasi");
+
+    return `
+      <div class="recipient-status-summary" title="${this.escapeAttr(this.logRecipientStatusText(log))}">
+        ${recipients.map((item) => `
+          <span class="recipient-status-chip">
+            <strong>${this.escapeHtml(this.firstName(item.nama || "-"))}</strong>
+            <span>${this.escapeHtml(this.displayStatusLabel(item.status || "Koordinasi").toLowerCase())}</span>
+          </span>
+        `).join("")}
+      </div>`;
+  },
+
   suratMatchesFilter(surat = {}, filter = "all") {
     if (!filter || filter === "all") return true;
     if (filter === "Belum Dibaca") return this.readStatusInfo(surat).label === "Belum Dibaca";
     if (filter === "Sudah Dibaca") return this.readStatusInfo(surat).label === "Sudah Dibaca";
-    if (filter === "Belum Selesai") return surat.statusWorkflow !== "Selesai";
-    if (filter === "Proses") {
-      return ["Diproses", "Pending Proses", "Di-WA"].includes(surat.statusWorkflow);
-    }
-    return surat.statusWorkflow === filter;
+    const filterKey = DataLoader.normalizeLookup(filter);
+    const workflowKey = DataLoader.normalizeLookup(this.displayStatusLabel(surat.statusWorkflow || ""));
+    const processKey = DataLoader.normalizeLookup(this.suratProcessStatus(surat));
+    if (filterKey === "belum selesai") return processKey.includes("belum selesai") || workflowKey !== "selesai";
+    if (filterKey === "proses") return processKey.includes("proses") || processKey.includes("pending") || processKey.includes("wa");
+    return workflowKey === filterKey || processKey === filterKey;
   },
 
   setLoading(message) {
@@ -333,20 +622,17 @@ const Dashboard = {
   getSidebarSuratBadgeCount() {
     const session = this.session || {};
     if (session.role === "admin") {
-      const stats = DataLoader.getStats();
-      return (stats.baru || 0) + (stats.dikembalikan || 0);
+      return DataLoader.getStats().naskahSuratAktif || 0;
     }
 
-    return DataLoader.getSuratMasuk()
-      .filter((surat) => surat.assignedTo === session.id)
-      .filter((surat) => surat.statusWorkflow !== "Selesai")
-      .length;
+    return this.getStaffTaskSummary(this.getSessionStaffTasks()).belumSelesai || 0;
   },
 
   renderSidebar() {
     const session = this.session;
     const isAdmin = session.role === "admin";
     const badge = this.getSidebarSuratBadgeCount();
+    const staffSummary = isAdmin ? null : this.getStaffTaskSummary(this.getSessionStaffTasks());
 
     document.getElementById("sidebarUser").innerHTML = `
       <div class="user-avatar">${this.escapeHtml(this.initials(session.nama))}</div>
@@ -364,7 +650,7 @@ const Dashboard = {
         </button>
         <button class="nav-item" data-view="surat" onclick="Dashboard.navigate('surat')">
           <span class="nav-icon">${this.icon("inbox")}</span>
-          <span>Naskah Surat</span>
+          <span>Daftar Tugas</span>
           ${badge > 0 ? `<span class="nav-badge">${badge}</span>` : ""}
         </button>`;
 
@@ -381,6 +667,40 @@ const Dashboard = {
         <button class="nav-item" data-view="staff" onclick="Dashboard.navigate('staff')">
           <span class="nav-icon">${this.icon("users")}</span>
           <span>Monitoring Tindak Lanjut</span>
+        </button>
+        <button class="nav-item" data-view="config" onclick="Dashboard.navigate('config')">
+          <span class="nav-icon">${this.icon("settings")}</span>
+          <span>Konfigurasi</span>
+        </button>`;
+    } else {
+      nav += `
+        <button class="nav-item" data-view="taskTodo" onclick="Dashboard.navigate('taskTodo')">
+          <span class="nav-icon">${this.icon("hourglass")}</span>
+          <span>Belum Dikerjakan</span>
+          ${(staffSummary?.tugasBaru || 0) > 0 ? `<span class="nav-badge">${staffSummary.tugasBaru}</span>` : ""}
+        </button>
+        <button class="nav-item" data-view="taskProcess" onclick="Dashboard.navigate('taskProcess')">
+          <span class="nav-icon">${this.icon("play")}</span>
+          <span>Diproses</span>
+          ${(staffSummary?.sedangDiproses || 0) > 0 ? `<span class="nav-badge">${staffSummary.sedangDiproses}</span>` : ""}
+        </button>
+        <button class="nav-item" data-view="taskPending" onclick="Dashboard.navigate('taskPending')">
+          <span class="nav-icon">${this.icon("settings")}</span>
+          <span>Pending</span>
+          ${(staffSummary?.pending || 0) > 0 ? `<span class="nav-badge">${staffSummary.pending}</span>` : ""}
+        </button>
+        <button class="nav-item" data-view="taskDone" onclick="Dashboard.navigate('taskDone')">
+          <span class="nav-icon">${this.icon("checkCircle")}</span>
+          <span>Sudah Selesai</span>
+          ${(staffSummary?.selesai || 0) > 0 ? `<span class="nav-badge">${staffSummary.selesai}</span>` : ""}
+        </button>
+        <button class="nav-item" data-view="cariSurat" onclick="Dashboard.navigate('cariSurat')">
+          <span class="nav-icon">${this.icon("search")}</span>
+          <span>Cari Surat</span>
+        </button>
+        <button class="nav-item" data-view="history" onclick="Dashboard.navigate('history')">
+          <span class="nav-icon">${this.icon("clipboardList")}</span>
+          <span>History</span>
         </button>`;
     }
 
@@ -422,6 +742,12 @@ const Dashboard = {
       this.currentStaffFilter = "all";
       this.searchQuery = "";
       this.koordinasiSearchQuery = "";
+      if (view !== "cariSurat") {
+        this.cariSuratQuery = "";
+      }
+      if (view === "dashboard" && this.session?.role === "staff") {
+        this.staffTaskFilter = "todo";
+      }
       if (view !== "koordinasi") {
         this.logSearchQuery = "";
         this.logStaffFilter = "all";
@@ -438,10 +764,17 @@ const Dashboard = {
 
     const titles = {
       dashboard: "Dashboard",
-      surat: "Naskah Surat",
+      surat: "Daftar Tugas",
       koordinasiMasuk: "Koordinasi Lintas Kerja",
       koordinasi: "Log Koordinasi",
       staff: "Monitoring Tindak Lanjut",
+      history: "History",
+      taskTodo: "Belum Dikerjakan",
+      taskProcess: "Diproses",
+      taskPending: "Pending",
+      taskDone: "Sudah Selesai",
+      cariSurat: "Cari Surat",
+      config: "Konfigurasi",
       token: "Token SRIKANDI"
     };
     document.getElementById("pageTitle").textContent = titles[view] || "Dashboard";
@@ -452,6 +785,13 @@ const Dashboard = {
     else if (view === "koordinasiMasuk") this.renderKoordinasiMasuk();
     else if (view === "koordinasi") this.renderKoordinasi();
     else if (view === "staff") this.renderStaffView();
+    else if (view === "history") this.renderStaffHistoryPage();
+    else if (view === "taskTodo") this.renderStaffStatusPage("todo");
+    else if (view === "taskProcess") this.renderStaffStatusPage("process");
+    else if (view === "taskPending") this.renderStaffStatusPage("pending");
+    else if (view === "taskDone") this.renderStaffStatusPage("done");
+    else if (view === "cariSurat") this.renderCariSuratPage();
+    else if (view === "config") this.renderConfigPage();
     else if (view === "token") this.renderTokenPage();
   },
 
@@ -465,13 +805,12 @@ const Dashboard = {
     const staffHistory = this.getStaffHistory();
 
     if (!isAdmin) {
-      const staffSurat = DataLoader.getSuratMasuk().filter((s) => s.assignedTo === this.session.id);
-      const myStats = {
-        total: staffSurat.length,
-        ditugaskan: staffSurat.filter((s) => s.statusWorkflow === "Ditugaskan").length,
-        diproses: staffSurat.filter((s) => DataLoader.isProcessStatus(s.statusWorkflow)).length,
-        selesai: staffSurat.filter((s) => s.statusWorkflow === "Selesai").length
-      };
+      const detail = this.getStaffWorkloadDetail(this.session.id) || { staff: this.session, items: [] };
+      const staffTasks = detail.items || [];
+      const myStats = this.getStaffTaskSummary(staffTasks);
+      const filteredStaffTasks = this.getFilteredStaffTasks(staffTasks);
+      const visibleStaffTasks = filteredStaffTasks.slice(0, 10);
+      const recentHistory = staffTasks.slice(0, 6);
 
       body.innerHTML = `
         <section class="workspace-intro fade-in">
@@ -483,54 +822,82 @@ const Dashboard = {
         </section>
         <div class="stats-grid fade-in">
           ${this.renderStatCard("blue", "Total Tugas Saya", myStats.total, "clipboardList")}
-          ${this.renderStatCard("yellow", "Belum Dikerjakan", myStats.ditugaskan, "hourglass")}
+          ${this.renderStatCard("red", "Belum Dikerjakan", myStats.tugasBaru, "hourglass")}
+          ${this.renderStatCard("purple", "Sedang Diproses", myStats.sedangDiproses, "settings")}
+          ${this.renderStatCard("yellow", "Pending", myStats.pending, "hourglass")}
           ${this.renderStatCard("green", "Selesai", myStats.selesai, "checkCircle")}
-          ${this.renderStatCard("purple", "Diproses", myStats.diproses, "settings")}
+        </div>
+        <div class="charts-grid two-column staff-dashboard-panels slide-up">
+          <div class="chart-card">
+            <div class="chart-header">
+              <div><p class="eyebrow">Grafik staff</p><h3>Status Tugas Saya</h3></div>
+            </div>
+            <div class="chart-container donut"><canvas id="staffStatusChart"></canvas></div>
+            <div class="status-legend" id="staffStatusLegend"></div>
+          </div>
+          <div class="chart-card">
+            <div class="chart-header">
+              <div><p class="eyebrow">History</p><h3>Aktivitas Terbaru</h3></div>
+              <button class="btn btn-sm btn-outline" onclick="Dashboard.navigate('history')">
+                ${this.icon("clipboardList")}
+                <span>Lihat Semua</span>
+              </button>
+            </div>
+            ${this.renderStaffHistoryList(recentHistory)}
+          </div>
         </div>
         <div class="table-card slide-up">
           <div class="table-header">
             <div>
               <p class="eyebrow">Prioritas</p>
-              <h3>Tugas Terbaru Saya</h3>
+              <h3>Tugas Terbaru Saya (${filteredStaffTasks.length} dari ${staffTasks.length})</h3>
             </div>
+            ${this.renderStaffTaskFilterControls(myStats)}
           </div>
           <div class="table-scroll">
-            <table class="data-table surat-table">
+            <table class="data-table surat-table surat-table-staff">
               <thead>
                 <tr>
-                  <th>No</th><th>Nomor Surat</th><th>Naskah</th><th>Asal Surat</th><th>Tanggal</th><th>Durasi</th><th>Status</th><th>Aksi</th>
+                  <th>No</th><th>Jenis</th><th>Naskah Surat</th><th>Tanggal</th><th>Durasi</th><th>Status Baca</th><th>Status Proses</th><th>Status Terakhir</th><th>Aksi</th>
                 </tr>
               </thead>
-              <tbody>${this.renderStaffRows(staffSurat.slice(0, 10))}</tbody>
+              <tbody>${this.renderStaffTaskRows(visibleStaffTasks)}</tbody>
             </table>
           </div>
         </div>`;
+      setTimeout(() => {
+        const composition = this.getStaffStatusComposition(myStats);
+        Charts.drawDonutChart("staffStatusChart", composition, {
+          size: 220,
+          centerValue: myStats.total,
+          centerLabel: "Tugas Saya"
+        });
+        this.renderStatusLegend(composition, "staffStatusLegend");
+      }, 80);
       return;
     }
 
     body.innerHTML = `
       <section class="workspace-intro fade-in">
         <div>
-          <p class="eyebrow">Monitoring akademik</p>
+          <p class="eyebrow">Monitoring</p>
           <h2>Ringkasan Surat LLDIKTI Wilayah I</h2>
         </div>
         <div class="intro-badge">${this.icon("calendar")} <span>${this.escapeHtml(new Date().toLocaleDateString("id-ID", { month: "long", year: "numeric" }))}</span></div>
       </section>
-      <div class="stats-grid fade-in compact">
+      <div class="stats-grid dashboard-summary-grid fade-in">
         ${this.renderStatCard("blue", "Total Data SRIKANDI", stats.totalDataSrikandi, "database")}
+        ${this.renderStatCard("red", "Belum Dikoordinasikan", stats.naskahSuratAktif, "fileText")}
+        ${this.renderStatCard("purple", "Log Koordinasi", stats.logKoordinasi, "clipboardList")}
         ${this.renderStatCard("green", "Naskah Surat", stats.naskahSurat, "inbox")}
-        ${this.renderStatCard("yellow", "Koordinasi Lintas Kerja", stats.koordinasiLintasKerja, "send")}
-        ${this.renderStatCard("purple", "Koordinasi Internal", stats.koordinasiInternal, "users")}
+        ${this.renderStatCard("red", "Belum Dibaca", stats.belumDibaca, "hourglass")}
+        ${this.renderStatCard("green", "Sudah Dibaca", stats.sudahDibaca, "checkCircle")}
         ${this.renderStatCard("red", "Belum Selesai", stats.belumSelesai, "rotateCcw")}
-        ${this.renderStatCard("green", "Selesai", stats.sudahSelesai, "checkCircle")}
-      </div>
-      <div class="dashboard-metric-strip fade-in">
-        ${this.renderMetricChip("blue", "Naskah Aktif", stats.naskahSuratAktif, "fileText")}
-        ${this.renderMetricChip("purple", "Log Koordinasi", stats.logKoordinasi, "clipboardList")}
-        ${this.renderMetricChip("purple", "Log Lintas Kerja", stats.koordinasiLintasBagian, "send")}
-        ${this.renderMetricChip("red", "Belum Dibaca", stats.belumDibaca, "hourglass")}
-        ${this.renderMetricChip("green", "Sudah Dibaca", stats.sudahDibaca, "checkCircle")}
-        ${this.renderMetricChip("yellow", "Proses/Pending", stats.diproses, "settings")}
+        ${this.renderStatCard("green", "Sudah Selesai", stats.sudahSelesai, "checkCircle")}
+        ${this.renderStatCard("yellow", "Koordinasi Lintas Kerja", stats.koordinasiMasuk, "send")}
+        ${this.renderStatCard("purple", "Koordinasi Internal", stats.koordinasiInternal, "users")}
+        ${this.renderStatCard("purple", "Log Lintas Kerja", stats.koordinasiLintasBagian, "send")}
+        ${this.renderStatCard("yellow", "Sedang Diproses/Pending", stats.pendingProses, "settings")}
       </div>
       <div class="charts-grid slide-up">
         <div class="chart-card">
@@ -598,21 +965,30 @@ const Dashboard = {
         startMonth: this.statsStartMonth,
         endMonth: this.statsEndMonth
       });
-      const labels = timeline.map((m) => m.key);
+      const labels = timeline.map((m) => this.formatTrendLabel(m.key));
       const palette = this.chartPalette();
 
       Charts.drawBarChart("monthlyChart", labels, [
         { label: "Naskah Surat", data: timeline.map((m) => m.disposisi), color: palette.blue },
         { label: "Koordinasi Masuk", data: timeline.map((m) => m.koordinasi), color: palette.yellow },
         { label: "Log Koordinasi", data: timeline.map((m) => m.log), color: palette.purple }
-      ]);
+      ], {
+        height: 280,
+        showValues: true,
+        showZeroValues: true
+      });
 
       const compositionColorMap = {
+        "Belum Dikerjakan": palette.red,
+        "Tugas Baru": palette.yellow,
         "Ditugaskan": palette.yellow,
         "Belum Dibaca": palette.orange,
         "Sudah Dibaca": palette.blue,
+        "Sedang Diproses": palette.purple,
+        "Sedang Diproses/Pending": palette.purple,
         "Proses/Pending": palette.purple,
         "Belum Selesai": palette.red,
+        "Belum Dikoordinasikan": palette.red,
         "Selesai": palette.green,
         "Dikembalikan": palette.red
       };
@@ -655,11 +1031,34 @@ const Dashboard = {
   },
 
   suratTitle(s = {}) {
-    return s.perihal || s.nomorNaskah || s.naskahMasukId || s.id || "-";
+    const context = {
+      no: s.no,
+      idRaw: s.id,
+      naskahMasukId: s.naskahMasukId,
+      nomorSurat: s.nomorSurat,
+      nomorNaskah: s.nomorNaskah
+    };
+    const candidates = [
+      s.perihal,
+      s.hal,
+      s.ringkasan,
+      s.subject,
+      s.nomorNaskah,
+      s.nomorSurat,
+      s.naskahMasukId,
+      s.id
+    ];
+    for (const candidate of candidates) {
+      const clean = DataLoader.cleanNaskahText
+        ? DataLoader.cleanNaskahText(candidate, context)
+        : this.cleanDisplayValue(candidate);
+      if (clean) return clean;
+    }
+    return "-";
   },
 
   suratNumber(s = {}) {
-    return s.nomorNaskah || s.nomorSurat || s.naskahMasukId || "-";
+    return s.nomorSurat || s.nomorNaskah || "-";
   },
 
   suratSubtitle(s = {}) {
@@ -671,22 +1070,36 @@ const Dashboard = {
     return !text || text === "-" ? "" : text;
   },
 
-  suratOriginName(s = {}) {
-    return this.cleanDisplayValue(s.namaPengirim) ||
-      this.cleanDisplayValue(s.dariLengkap) ||
-      this.cleanDisplayValue(s.institusi) ||
+  suratOriginParts(s = {}) {
+    const parsed = DataLoader.parseUraianInformasi(s.dariLengkap || "");
+    const nama = this.cleanDisplayValue(s.namaPengirim) ||
+      this.cleanDisplayValue(parsed[2]) ||
+      this.cleanDisplayValue(s.dari);
+    const jabatan = this.cleanDisplayValue(s.jabatanPengirim) ||
+      this.cleanDisplayValue(parsed[4]);
+    const instansi = this.cleanDisplayValue(s.institusi) ||
       this.cleanDisplayValue(s.asalKampus) ||
-      this.cleanDisplayValue(s.jabatanPengirim) ||
-      this.cleanDisplayValue(s.dari) ||
+      this.cleanDisplayValue(parsed[3]);
+
+    return { nama, jabatan, instansi };
+  },
+
+  suratOriginName(s = {}) {
+    const origin = this.suratOriginParts(s);
+    return origin.nama ||
+      this.cleanDisplayValue(s.dariLengkap) ||
+      origin.jabatan ||
+      origin.instansi ||
       this.cleanDisplayValue(s.asalSurat) ||
       "-";
   },
 
   suratOriginMeta(s = {}) {
     const primary = this.suratOriginName(s);
+    const origin = this.suratOriginParts(s);
     return [
-      this.cleanDisplayValue(s.institusi || s.asalKampus),
-      this.cleanDisplayValue(s.jabatanPengirim)
+      origin.jabatan,
+      origin.instansi
     ]
       .filter((part) => part && part !== primary)
       .join(" - ");
@@ -725,6 +1138,28 @@ const Dashboard = {
       red: styles.getPropertyValue("--chart-red").trim() || "#dc2626",
       purple: styles.getPropertyValue("--chart-purple").trim() || "#7c3aed"
     };
+  },
+
+  formatTrendLabel(key) {
+    if (this.statsMode === "daily") {
+      const date = DataLoader.parseStatDate(key);
+      if (!date) return key;
+      return date.toLocaleDateString("id-ID", { weekday: "long" });
+    }
+
+    if (this.statsMode === "weekly") {
+      const weekStart = DataLoader.weekStartDate(key);
+      if (!weekStart) return key;
+      const weekMatch = String(key || "").match(/^(\d{4})-W(\d{2})$/);
+      const weekNumber = Number(weekMatch?.[2] || 0);
+      const monthYear = weekStart.toLocaleDateString("id-ID", { month: "long", year: "numeric" });
+      return `Minggu ${weekNumber}\n${monthYear}`;
+    }
+
+    const monthDate = DataLoader.parseStatDate(`${key}-01`);
+    if (!monthDate) return key;
+    return monthDate.toLocaleDateString("id-ID", { month: "long" }) + "\n" +
+      monthDate.toLocaleDateString("id-ID", { year: "numeric" });
   },
 
   renderStatsFilterControls() {
@@ -839,6 +1274,41 @@ const Dashboard = {
       </div>`).join("");
   },
 
+  lintasRecipientRole(recipient = {}) {
+    const role = typeof DataLoader.bestRecipientRole === "function"
+      ? DataLoader.bestRecipientRole(recipient, DataLoader.getStaffList())
+      : recipient.jabatan || recipient.jabatan_nama || recipient.organisasi_nama || "";
+    const key = DataLoader.normalizeLookup(role);
+    if (!role || key === "staff" || key === "staf") return "Ketua/Bagian Tujuan";
+    return role;
+  },
+
+  renderLintasTargetCell(recipients = []) {
+    if (!recipients.length) {
+      return `
+        <div class="lintas-target-cell">
+          <strong>-</strong>
+          <span>Ketua/Bagian Tujuan</span>
+        </div>`;
+    }
+
+    return `
+      <div class="lintas-target-list">
+        ${recipients.map((recipient) => {
+          const role = this.lintasRecipientRole(recipient);
+          const unit = String(recipient.organisasi_nama || "").trim();
+          const meta = [role, unit && !DataLoader.normalizeLookup(role).includes(DataLoader.normalizeLookup(unit)) ? unit : ""]
+            .filter(Boolean)
+            .join(" - ");
+          return `
+            <div class="lintas-target-cell">
+              <strong>${this.escapeHtml(recipient.nama || recipient.user_nama || "-")}</strong>
+              <span>${this.escapeHtml(meta || "Ketua/Bagian Tujuan")}</span>
+            </div>`;
+        }).join("")}
+      </div>`;
+  },
+
   getCoordinationRecipients() {
     const counts = {};
     DataLoader.getLogKoordinasi().forEach((log) => {
@@ -902,7 +1372,7 @@ const Dashboard = {
       recipients.forEach((recipient) => {
         const target = meaningful(recipient.nama) || "Ketua Tim";
         const source = meaningful(log.dari) || "Koordinator SRIKANDI";
-        const role = meaningful(recipient.jabatan);
+        const role = meaningful(this.lintasRecipientRole(recipient));
         push(
           target,
           "",
@@ -910,7 +1380,7 @@ const Dashboard = {
           log.status,
           {
             key: target,
-            meta: `Dari: ${source}${role ? ` - ${role}` : ""}`
+            meta: `${role || "Ketua/Bagian Tujuan"} - Dari: ${source}`
           }
         );
       });
@@ -951,8 +1421,8 @@ const Dashboard = {
       </div>`;
   },
 
-  renderStatusLegend(items = []) {
-      const target = document.getElementById("statusLegend");
+  renderStatusLegend(items = [], targetId = "statusLegend") {
+    const target = document.getElementById(targetId);
     if (!target) return;
     target.innerHTML = items.map((item) => `
       <div class="status-legend-item">
@@ -960,6 +1430,424 @@ const Dashboard = {
         <span>${this.escapeHtml(item.label)}</span>
         <strong>${this.escapeHtml(item.value)}</strong>
       </div>`).join("");
+  },
+
+  getSessionStaffTasks() {
+    if (!this.session || this.session.role === "admin") return [];
+    const detail = this.getStaffWorkloadDetail(this.session.id);
+    return detail?.items || [];
+  },
+
+  getStaffTaskStatusKey(item = {}) {
+    const label = item.processStatus || this.suratProcessStatus(item);
+    const key = DataLoader.normalizeLookup(label);
+    const configured = DataLoader.getProcessStatuses().find((status) => (
+      DataLoader.normalizeLookup(status.value) === key ||
+      DataLoader.normalizeLookup(status.label) === key
+    ));
+    if (["todo", "process", "pending", "done"].includes(configured?.category)) {
+      return configured.category;
+    }
+    if (key.includes("pending")) return "pending";
+    if (
+      key.startsWith("selesai") ||
+      key.includes("sudah selesai") ||
+      key.includes("telah disetujui") ||
+      key.includes("telah diperbarui")
+    ) return "done";
+    if (key.includes("belum dikerjakan") || key.includes("belum diterima") || key.includes("belum selesai")) return "todo";
+    if (
+      key.includes("sudah diterima") ||
+      key.includes("sedang") ||
+      key.includes("proses") ||
+      key.includes("diproses") ||
+      key.includes("menunggu") ||
+      key.includes("penerbitan") ||
+      key.includes("ditelaah") ||
+      key.includes("visitasi") ||
+      key.includes("bap") ||
+      key.includes("wa") ||
+      key.includes("whatsapp")
+    ) return "process";
+    return "todo";
+  },
+
+  getStaffTaskSummary(items = []) {
+    const summary = {
+      total: items.length,
+      tugasBaru: 0,
+      sedangDiproses: 0,
+      pending: 0,
+      selesai: 0,
+      belumSelesai: 0
+    };
+
+    items.forEach((item) => {
+      const key = this.getStaffTaskStatusKey(item);
+      if (key === "pending") summary.pending += 1;
+      else if (key === "process") summary.sedangDiproses += 1;
+      else if (key === "done") summary.selesai += 1;
+      else summary.tugasBaru += 1;
+    });
+
+    summary.belumSelesai = Math.max(0, summary.total - summary.selesai);
+    return summary;
+  },
+
+  getFilteredStaffTasks(items = [], filter = this.staffTaskFilter || "todo") {
+    return items.filter((item) => this.getStaffTaskStatusKey(item) === filter);
+  },
+
+  staffStatusPageConfig(statusKey = "todo") {
+    const configs = {
+      todo: {
+        key: "todo",
+        title: "Belum Dikerjakan",
+        eyebrow: "Tugas perlu ditindaklanjuti",
+        icon: "hourglass",
+        tone: "red",
+        emptyTitle: "Tidak ada tugas belum dikerjakan",
+        emptyMessage: "Semua tugas pada akun ini sudah masuk proses atau selesai."
+      },
+      process: {
+        key: "process",
+        title: "Diproses",
+        eyebrow: "Tugas sedang dikerjakan",
+        icon: "play",
+        tone: "purple",
+        emptyTitle: "Tidak ada tugas diproses",
+        emptyMessage: "Tugas yang sedang berjalan akan tampil di sini."
+      },
+      pending: {
+        key: "pending",
+        title: "Pending",
+        eyebrow: "Tugas dihentikan sementara",
+        icon: "settings",
+        tone: "yellow",
+        emptyTitle: "Tidak ada tugas pending",
+        emptyMessage: "Tugas yang ditahan sementara akan tampil di sini."
+      },
+      done: {
+        key: "done",
+        title: "Sudah Selesai",
+        eyebrow: "Tugas telah diselesaikan",
+        icon: "checkCircle",
+        tone: "green",
+        emptyTitle: "Belum ada tugas selesai",
+        emptyMessage: "Tugas yang selesai akan masuk ke arsip ini."
+      }
+    };
+    return configs[statusKey] || configs.todo;
+  },
+
+  statusUpdatedAt(item = {}) {
+    const historyDates = (item.riwayat || [])
+      .map((entry) => entry.waktu || entry.updatedAt || "")
+      .filter(Boolean);
+    return this.latestStatusMoment([
+      item.statusUpdatedAt,
+      item.updatedAt,
+      item.tanggalSelesai,
+      item.tanggal_selesai,
+      item.tanggalDilihatRaw,
+      item.tanggalDilihat,
+      item.tanggalKoordinasiRaw,
+      item.tanggalKoordinasi,
+      item.assignedDate,
+      item.createdAt,
+      ...historyDates
+    ]);
+  },
+
+  statusLastText(item = {}) {
+    const status = item.processStatus || this.suratProcessStatus(item);
+    const updatedAt = this.statusUpdatedAt(item);
+    return updatedAt
+      ? `${status} - diperbarui ${this.formatDateTime(updatedAt)}`
+      : `${status} - belum ada waktu update`;
+  },
+
+  renderLastStatusCell(item = {}) {
+    const updatedAt = this.statusUpdatedAt(item);
+    return `
+      <div class="last-status-cell" title="${this.escapeAttr(this.statusLastText(item))}">
+        ${this.badge(item.processStatus || this.suratProcessStatus(item))}
+        <span>${updatedAt ? `Diperbarui ${this.formatDateTime(updatedAt)}` : "Belum ada waktu update"}</span>
+      </div>`;
+  },
+
+  getStaffStatusComposition(summary = {}) {
+    const palette = this.chartPalette();
+    return [
+      { label: "Belum Dikerjakan", value: summary.tugasBaru || 0, color: palette.red },
+      { label: "Sedang Diproses", value: summary.sedangDiproses || 0, color: palette.purple },
+      { label: "Pending", value: summary.pending || 0, color: palette.orange },
+      { label: "Sudah Selesai", value: summary.selesai || 0, color: palette.green }
+    ];
+  },
+
+  renderStaffTaskFilterControls(summary = {}) {
+    const filters = [
+      { id: "todo", label: "Belum Dikerjakan", count: summary.tugasBaru || 0 },
+      { id: "process", label: "Sedang Diproses", count: summary.sedangDiproses || 0 },
+      { id: "pending", label: "Pending", count: summary.pending || 0 },
+      { id: "done", label: "Sudah Selesai", count: summary.selesai || 0 }
+    ];
+
+    return `
+      <div class="staff-task-toolbar">
+        <span class="staff-task-label">Filter</span>
+        <div class="segmented-control staff-task-filter" role="group" aria-label="Filter prioritas tugas">
+          ${filters.map((filter) => `
+            <button class="segment-btn ${this.staffTaskFilter === filter.id ? "active" : ""}" onclick="Dashboard.setStaffTaskFilter('${filter.id}')">
+              <span>${this.escapeHtml(filter.label)}</span>
+              <strong>${this.escapeHtml(filter.count)}</strong>
+            </button>`).join("")}
+        </div>
+      </div>`;
+  },
+
+  setStaffTaskFilter(filter) {
+    this.staffTaskFilter = filter || "todo";
+    this.renderDashboard();
+  },
+
+  renderStaffStatusPage(statusKey = "todo") {
+    if (this.session.role === "admin") {
+      document.getElementById("contentBody").innerHTML = this.renderEmptyState("shield", "Halaman khusus staff", "Daftar status tugas hanya tampil saat login sebagai staff.");
+      return;
+    }
+
+    const config = this.staffStatusPageConfig(statusKey);
+    this.staffTaskFilter = config.key;
+    const allTasks = this.getSessionStaffTasks();
+    const summary = this.getStaffTaskSummary(allTasks);
+    const filtered = this.getFilteredStaffTasks(allTasks, config.key);
+    const totalPages = Math.ceil(filtered.length / this.perPage);
+    if (totalPages && this.currentPage > totalPages) this.currentPage = totalPages;
+    const start = (this.currentPage - 1) * this.perPage;
+    const pageData = filtered.slice(start, start + this.perPage);
+    const body = document.getElementById("contentBody");
+
+    body.innerHTML = `
+      <section class="workspace-intro fade-in">
+        <div>
+          <p class="eyebrow">${this.escapeHtml(config.eyebrow)}</p>
+          <h2>${this.escapeHtml(config.title)}</h2>
+        </div>
+        <div class="intro-badge">${this.icon(config.icon)} <span>${this.escapeHtml(this.firstName(this.session.nama))}</span></div>
+      </section>
+      <div class="stats-grid compact fade-in">
+        ${this.renderStatCard("blue", "Total Tugas Saya", summary.total, "database")}
+        ${this.renderStatCard("red", "Belum Dikerjakan", summary.tugasBaru, "hourglass")}
+        ${this.renderStatCard("purple", "Sedang Diproses", summary.sedangDiproses, "play")}
+        ${this.renderStatCard("yellow", "Pending", summary.pending, "settings")}
+        ${this.renderStatCard("green", "Sudah Selesai", summary.selesai, "checkCircle")}
+      </div>
+      <div class="table-card slide-up">
+        <div class="table-header">
+          <div>
+            <p class="eyebrow">Daftar tugas staff</p>
+            <h3>${this.escapeHtml(config.title)} (${filtered.length})</h3>
+          </div>
+        </div>
+        <div class="table-scroll">
+          <table class="data-table surat-table surat-table-staff">
+            <thead>
+              <tr>
+                <th>No</th><th>Jenis</th><th>Naskah Surat</th><th>Tanggal</th><th>Durasi</th><th>Status Baca</th><th>Status Proses</th><th>Status Terakhir</th><th>Aksi</th>
+              </tr>
+            </thead>
+            <tbody>${pageData.length ? this.renderStaffTaskRows(pageData, start) : `
+              <tr><td colspan="9">${this.renderEmptyState(config.icon, config.emptyTitle, config.emptyMessage)}</td></tr>`}</tbody>
+          </table>
+        </div>
+        ${this.renderPagination(totalPages)}
+      </div>`;
+  },
+
+  splitOwnerNames(value) {
+    return String(value || "")
+      .split(/\n+|;\s*|\|\s*|,\s*/)
+      .map((part) => part.replace(/^>\s*/, "").split(/\s+-\s+/)[0].trim())
+      .filter(Boolean);
+  },
+
+  getSuratTaskOwnerNames(item = {}) {
+    const staffList = DataLoader.getStaffList();
+    const names = [];
+    const add = (value) => {
+      const clean = String(value || "").trim();
+      if (!clean || clean === "-") return;
+      const key = DataLoader.normalizeLookup(clean);
+      if (!key || names.some((name) => DataLoader.normalizeLookup(name) === key)) return;
+      names.push(clean);
+    };
+
+    if (item.assignedTo) {
+      const staff = DataLoader.getStaffById(item.assignedTo);
+      add(staff?.nama || item.assignedTo);
+    }
+    (item.staffNames || []).forEach(add);
+    (item.recipientDetails || []).forEach((recipient) => {
+      add(recipient.user_nama || recipient.nama);
+    });
+    this.splitOwnerNames(item.kepada).forEach(add);
+
+    return names;
+  },
+
+  isCurrentStaffTask(item = {}) {
+    if (!this.session || this.session.role !== "staff") return false;
+    if (item.assignedTo === this.session.id) return true;
+    const owners = this.getSuratTaskOwnerNames(item);
+    return DataLoader.resolveStaffIdByNames([this.session], owners) === this.session.id;
+  },
+
+  renderTaskOwnerCell(item = {}) {
+    const owners = this.getSuratTaskOwnerNames(item);
+    if (!owners.length) return '<span class="muted">Belum ada penanggung jawab</span>';
+    return `
+      <div class="owner-list-cell">
+        ${owners.slice(0, 4).map((name) => `<span>${this.escapeHtml(name)}</span>`).join("")}
+        ${owners.length > 4 ? `<small>+${owners.length - 4} lainnya</small>` : ""}
+      </div>`;
+  },
+
+  getCariSuratResults() {
+    const query = DataLoader.normalizeLookup(this.cariSuratQuery);
+    if (!query) return [];
+
+    return DataLoader.getNaskahSuratList()
+      .filter((item) => !this.isCurrentStaffTask(item))
+      .filter((item) => {
+        const owners = this.getSuratTaskOwnerNames(item).join(" ");
+        const haystack = [
+          this.suratNumber(item),
+          this.suratTitle(item),
+          this.suratOriginLine(item),
+          this.suratOriginName(item),
+          this.suratOriginMeta(item),
+          this.suratTypeLabel(item),
+          this.readStatusInfo(item).label,
+          this.suratProcessStatus(item),
+          owners,
+          item.id,
+          item.naskahMasukId
+        ].join(" ");
+        return DataLoader.normalizeLookup(haystack).includes(query);
+      });
+  },
+
+  renderCariSuratPage() {
+    const body = document.getElementById("contentBody");
+    if (this.session.role === "admin") {
+      body.innerHTML = this.renderEmptyState("shield", "Halaman khusus staff", "Cari Surat digunakan staff untuk mencari surat di luar tugasnya.");
+      return;
+    }
+
+    const results = this.getCariSuratResults();
+    const hasQuery = Boolean(DataLoader.normalizeLookup(this.cariSuratQuery));
+    const totalPages = Math.ceil(results.length / this.perPage);
+    if (totalPages && this.currentPage > totalPages) this.currentPage = totalPages;
+    const start = (this.currentPage - 1) * this.perPage;
+    const pageData = results.slice(start, start + this.perPage);
+
+    body.innerHTML = `
+      <section class="workspace-intro fade-in">
+        <div>
+          <p class="eyebrow">Pencarian lintas tugas</p>
+          <h2>Cari Surat</h2>
+        </div>
+        <div class="intro-badge">${this.icon("search")} <span>Bukan tugas saya</span></div>
+      </section>
+      <div class="table-card slide-up">
+        <div class="table-header">
+          <div>
+            <p class="eyebrow">Cari surat lain</p>
+            <h3>${hasQuery ? `Hasil Pencarian (${results.length})` : "Masukkan kata kunci surat"}</h3>
+          </div>
+          <div class="table-filters cari-surat-filters">
+            <div class="filter-input">
+              ${this.icon("search")}
+              <input type="text" placeholder="Cari nomor surat, perihal, asal, atau staff" id="cariSuratInput" value="${this.escapeAttr(this.cariSuratQuery)}" onkeydown="if(event.key==='Enter')Dashboard.onCariSuratSearch(this.value)">
+            </div>
+            <button class="btn btn-sm btn-primary" onclick="Dashboard.onCariSuratSearch(document.getElementById('cariSuratInput').value)">
+              ${this.icon("search")}
+              <span>Cari</span>
+            </button>
+            ${hasQuery ? `<button class="btn btn-sm btn-outline" onclick="Dashboard.clearCariSuratSearch()">${this.icon("x")}<span>Bersihkan</span></button>` : ""}
+          </div>
+        </div>
+        ${hasQuery ? `
+          <div class="table-scroll">
+            <table class="data-table cari-surat-table">
+              <thead>
+                <tr>
+                  <th>No</th><th>Naskah Surat</th><th>Pemilik/Tugas</th><th>Status Baca</th><th>Status Proses</th><th>Status Terakhir</th><th>Aksi</th>
+                </tr>
+              </thead>
+              <tbody>${pageData.length ? this.renderCariSuratRows(pageData, start) : `
+                <tr><td colspan="7">${this.renderEmptyState("search", "Surat tidak ditemukan", "Coba cari berdasarkan nomor surat, perihal, asal kampus, atau nama staff.")}</td></tr>`}</tbody>
+            </table>
+          </div>
+          ${this.renderPagination(totalPages)}` : this.renderEmptyState("search", "Cari surat di luar tugas saya", "Tekan Enter atau tombol Cari setelah memasukkan kata kunci.")}
+      </div>`;
+  },
+
+  renderCariSuratRows(items = [], startIdx = 0) {
+    return items.map((item, index) => {
+      const id = this.escapeAttr(item.id);
+      return `
+        <tr>
+          <td class="table-number">${startIdx + index + 1}</td>
+          <td>${this.renderSuratNaskahCell(item)}</td>
+          <td>${this.renderTaskOwnerCell(item)}</td>
+          <td>${this.readStatusCell(item)}</td>
+          <td>${this.renderProcessStatusCell(item)}</td>
+          <td>${this.renderLastStatusCell(item)}</td>
+          <td class="actions-cell">
+            <button class="btn btn-sm btn-outline" onclick="Dashboard.showDetail('${id}')">
+              ${this.icon("fileText")}
+              <span>Detail</span>
+            </button>
+          </td>
+        </tr>`;
+    }).join("");
+  },
+
+  onCariSuratSearch(query) {
+    this.cariSuratQuery = String(query || "").trim();
+    this.currentPage = 1;
+    this.renderCariSuratPage();
+  },
+
+  clearCariSuratSearch() {
+    this.cariSuratQuery = "";
+    this.currentPage = 1;
+    this.renderCariSuratPage();
+  },
+
+  renderStaffHistoryList(items = []) {
+    if (!items.length) {
+      return this.renderEmptyState("clipboardList", "Belum ada history", "Aktivitas staff akan tampil setelah ada tugas atau update status.");
+    }
+
+    return `
+      <div class="staff-history-list">
+        ${items.map((item) => `
+          <div class="staff-history-item">
+            <div>
+              <span class="activity-type ${this.escapeAttr(this.getStaffTaskStatusKey(item))}">${this.escapeHtml(item.detailSource || "Tugas")}</span>
+              <strong>${this.escapeHtml(this.suratTitle(item))}</strong>
+              <small>${this.escapeHtml(item.institusi || item.nomorNaskah || "-")}</small>
+            </div>
+            <div>
+              ${this.badge(item.processStatus || this.suratProcessStatus(item))}
+              <small>${this.formatDateTime(item.updatedAt || item.tanggalKoordinasi || item.tanggalNaskah)}</small>
+            </div>
+          </div>`).join("")}
+      </div>`;
   },
 
   getRecentDataActivity() {
@@ -1053,31 +1941,61 @@ const Dashboard = {
       </div>`;
   },
 
+  renderStatusFilterOptions() {
+    const options = [
+      ["all", "Semua Tindak Lanjut"],
+      ["Baru", "Baru"],
+      ["Belum Dikoordinasikan", "Belum Dikoordinasikan"],
+      ["Belum Dikerjakan", "Belum Dikerjakan"],
+      ["Belum Dibaca", "Belum Dibaca"],
+      ["Sudah Dibaca", "Sudah Dibaca"]
+    ];
+    DataLoader.getProcessStatuses().forEach((status) => {
+      options.push([status.value, status.label]);
+    });
+    options.push(
+      ["Belum Selesai", "Belum Selesai"],
+      ["Selesai", "Selesai"],
+      ["Dikembalikan", "Dikembalikan"]
+    );
+
+    const seen = new Set();
+    return options
+      .filter(([value]) => {
+        const key = DataLoader.normalizeLookup(value);
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      })
+      .map(([value, label]) => `<option value="${this.escapeAttr(value)}">${this.escapeHtml(label)}</option>`)
+      .join("");
+  },
+
   renderSuratMasuk() {
     const isAdmin = this.session.role === "admin";
     const staffList = DataLoader.getStaffList();
     const surat = isAdmin
       ? DataLoader.getNaskahSuratList()
-      : DataLoader.getSuratMasuk().filter((s) => s.assignedTo === this.session.id);
-    const tindakStats = DataLoader.getTindakLanjutStats();
+      : this.getSessionStaffTasks();
+    const dashboardStats = DataLoader.getStats();
 
     const body = document.getElementById("contentBody");
     body.innerHTML = `
       ${isAdmin ? `
         <div class="stats-grid fade-in compact">
-          ${this.renderStatCard("blue", "Naskah Surat", surat.length, "fileText")}
-          ${this.renderStatCard("yellow", "Ditugaskan", tindakStats.ditugaskan, "send")}
-          ${this.renderStatCard("red", "Belum Dibaca", tindakStats.belumDibaca, "hourglass")}
-          ${this.renderStatCard("green", "Sudah Dibaca", tindakStats.sudahDibaca, "checkCircle")}
-          ${this.renderStatCard("yellow", "Proses/Pending", tindakStats.proses, "settings")}
-          ${this.renderStatCard("red", "Belum Selesai", tindakStats.belumSelesai, "rotateCcw")}
-          ${this.renderStatCard("green", "Selesai", tindakStats.selesai, "checkCircle")}
+          ${this.renderStatCard("blue", "Naskah Surat", dashboardStats.totalDataSrikandi || surat.length, "fileText")}
+          ${this.renderStatCard("red", "Belum Dikoordinasikan", dashboardStats.naskahSuratAktif, "hourglass")}
+          ${this.renderStatCard("red", "Belum Dibaca", dashboardStats.belumDibaca, "hourglass")}
+          ${this.renderStatCard("green", "Sudah Dibaca", dashboardStats.sudahDibaca, "checkCircle")}
+          ${this.renderStatCard("yellow", "Sedang Diproses/Pending", dashboardStats.pendingProses, "settings")}
+          ${this.renderStatCard("red", "Belum Selesai", dashboardStats.belumSelesai, "rotateCcw")}
+          ${this.renderStatCard("green", "Selesai", dashboardStats.sudahSelesai, "checkCircle")}
         </div>` : ""}
       <div class="table-card slide-up">
         <div class="table-header">
           <div>
             <p class="eyebrow">${isAdmin ? "Arsip gabungan SRIKANDI" : "Daftar tugas"}</p>
-            <h3>Daftar Naskah Surat (${surat.length})</h3>
+            <h3>${isAdmin ? "Daftar Tugas" : "Daftar Tugas Saya"} (${surat.length})</h3>
           </div>
           <div class="table-filters">
             <div class="filter-input">
@@ -1087,18 +2005,7 @@ const Dashboard = {
             <label class="select-shell">
               ${this.icon("filter")}
               <select class="filter-select" id="filterStatus" onchange="Dashboard.onFilter(this.value)">
-                <option value="all">Semua Tindak Lanjut</option>
-                <option value="Baru">Baru</option>
-                <option value="Ditugaskan">Ditugaskan</option>
-                <option value="Belum Dibaca">Belum Dibaca</option>
-                <option value="Sudah Dibaca">Sudah Dibaca</option>
-                <option value="Proses">Proses/Pending</option>
-                <option value="Diproses">Diproses</option>
-                <option value="Pending Proses">Pending Proses</option>
-                <option value="Di-WA">Di-WA</option>
-                <option value="Belum Selesai">Belum Selesai</option>
-                <option value="Selesai">Selesai</option>
-                <option value="Dikembalikan">Dikembalikan</option>
+                ${this.renderStatusFilterOptions()}
               </select>
             </label>
             ${isAdmin ? `
@@ -1106,7 +2013,7 @@ const Dashboard = {
                 ${this.icon("users")}
                 <select class="filter-select" id="filterStaff" onchange="Dashboard.onStaffFilter(this.value)">
                   <option value="all">Semua Staff</option>
-                  <option value="unassigned">Belum Ditugaskan</option>
+                  <option value="unassigned">Belum Ada Tugas</option>
                   ${staffList.map((staff) => `<option value="${this.escapeAttr(staff.id)}">${this.escapeHtml(this.firstName(staff.nama))}</option>`).join("")}
                 </select>
               </label>` : ""}
@@ -1200,7 +2107,7 @@ const Dashboard = {
       <div class="table-scroll koordinasi-table-wrap">
         <table class="data-table koordinasi-lintas-table">
           <thead>
-            <tr><th>No</th><th>Naskah</th><th>Dari</th><th>Ketua Tujuan</th><th>Tanggal</th><th>Status</th><th>Aksi</th></tr>
+            <tr><th>No</th><th>Naskah Surat</th><th>Dari</th><th>Ketua/Bagian Tujuan</th><th>Waktu Dikoordinasikan</th><th>Status</th><th>Aksi</th></tr>
           </thead>
           <tbody>${pageData.map((item, index) => this.renderKoordinasiMasukRow(item, start + index + 1)).join("")}</tbody>
         </table>
@@ -1211,28 +2118,25 @@ const Dashboard = {
   renderKoordinasiMasukRow(item, number) {
     const id = this.escapeAttr(item.id);
     const recipients = DataLoader.getKoordinasiLintasRecipients(item);
-    const recipientText = recipients.map((recipient) => recipient.nama).join(", ") || "-";
-    const recipientMeta = recipients
-      .map((recipient) => [recipient.jabatan, recipient.organisasi_nama].filter(Boolean).join(" - "))
-      .filter(Boolean)
-      .join(" | ");
     return `
       <tr>
         <td class="table-number">${number}</td>
         <td>
-          <div class="perihal">${this.escapeHtml(item.perihal || "-")}</div>
-          <div class="institusi">
-            <span class="mono-small">${this.escapeHtml(item.nomorNaskah || "-")}</span>
-            ${item.asalKampus || item.institusi ? `<span>${this.escapeHtml(item.asalKampus || item.institusi)}</span>` : ""}
+          <div class="lintas-naskah-cell">
+            <strong>${this.escapeHtml(String(item.perihal || "-").toUpperCase())}</strong>
+            <span>Asal: ${this.escapeHtml(item.asalKampus || item.institusi || "-")}</span>
+            <span>No: ${this.escapeHtml(item.nomorNaskah || item.nomorSurat || "-")}</span>
           </div>
         </td>
-        <td class="person-cell">${this.escapeHtml(item.dari || "-")}</td>
         <td>
-          <div class="perihal">${this.escapeHtml(recipientText)}</div>
-          <div class="institusi">${this.escapeHtml(recipientMeta)}</div>
+          <div class="lintas-from-cell">
+            <strong>${this.escapeHtml(item.dari || "-")}</strong>
+            <span>Koordinator</span>
+          </div>
         </td>
+        <td>${this.renderLintasTargetCell(recipients)}</td>
         <td class="date-cell">${this.formatDateTime(item.tanggalKoordinasiRaw || item.tanggalKoordinasi)}</td>
-        <td>${this.badge(item.status || "Koordinasi")}</td>
+        <td>${this.renderKoordinasiLintasStatus(item)}</td>
         <td class="actions-cell">
           <button class="btn btn-sm btn-outline" onclick="Dashboard.showKoordinasiMasukDetail('${id}')">
             ${this.icon("fileText")}
@@ -1262,8 +2166,11 @@ const Dashboard = {
         ${this.detailRow("Asal Kampus", item.asalKampus || item.institusi || "-")}
         ${this.detailRow("Dari", item.dari || "-", true)}
         ${this.detailRow("Ketua Tujuan", recipientRows || "-", true)}
-        ${this.detailRow("Tanggal Koordinasi", this.formatDateTime(item.tanggalKoordinasiRaw || item.tanggalKoordinasi))}
-        ${this.detailRow("Status", item.status || "-")}
+        ${this.detailRow("Waktu di Koordinasikan", this.formatDateTime(item.tanggalKoordinasiRaw || item.tanggalKoordinasi))}
+        <div class="detail-row">
+          <div class="detail-label">Status</div>
+          <div class="detail-value">${this.renderKoordinasiLintasStatus(item)}</div>
+        </div>
         <div class="detail-row detail-full">
           <div class="detail-label">Instruksi/Catatan</div>
           <div class="detail-value">${this.formatMultiline(item.pesan || item.instruksi || "-")}</div>
@@ -1325,7 +2232,7 @@ const Dashboard = {
     const isAdmin = this.session.role === "admin";
     let surat = isAdmin
       ? DataLoader.getNaskahSuratList()
-      : DataLoader.getSuratMasuk().filter((s) => s.assignedTo === this.session.id);
+      : this.getSessionStaffTasks();
 
     if (this.currentFilter !== "all") surat = surat.filter((s) => this.suratMatchesFilter(s, this.currentFilter));
     if (isAdmin && this.currentStaffFilter !== "all") {
@@ -1338,7 +2245,12 @@ const Dashboard = {
         const haystack = [
           this.suratTitle(s),
           this.suratSubtitle(s),
+          this.suratTypeLabel(s),
+          this.suratNumber(s),
+          this.readStatusInfo(s).label,
+          this.suratProcessStatus(s),
           s.nomorNaskah,
+          s.nomorSurat,
           s.naskahMasukId,
           s.namaPengirim,
           s.institusi,
@@ -1375,18 +2287,17 @@ const Dashboard = {
     if (isAdmin) {
       rows = pageData.map((suratItem, index) => this.renderAdminSuratRow(suratItem, start + index + 1)).join("");
     } else {
-      rows = this.renderStaffRows(pageData, start);
+      rows = this.renderStaffTaskRows(pageData, start);
     }
+    const headers = isAdmin
+      ? `<th>No</th><th>Jenis</th><th>Naskah Surat</th><th>Tanggal</th><th>Durasi</th><th>Tindak Lanjut</th><th>Status Baca</th><th>Status Proses</th><th>Staff</th><th>Assign</th><th>Aksi</th>`
+      : `<th>No</th><th>Jenis</th><th>Naskah Surat</th><th>Tanggal</th><th>Durasi</th><th>Status Baca</th><th>Status Proses</th><th>Status Terakhir</th><th>Aksi</th>`;
 
     container.innerHTML = `
       <div class="table-scroll">
-        <table class="data-table surat-table">
+        <table class="data-table surat-table ${isAdmin ? "surat-table-admin" : "surat-table-staff"}">
           <thead>
-            <tr>
-              <th>No</th><th>Nomor Surat</th><th>Naskah</th><th>Asal Surat</th><th>Tanggal</th><th>Durasi</th><th>Tindak Lanjut</th>
-              ${isAdmin ? "<th>Baca</th><th>Staff</th><th>Assign</th>" : ""}
-              <th>Aksi</th>
-            </tr>
+            <tr>${headers}</tr>
           </thead>
           <tbody>${rows}</tbody>
         </table>
@@ -1402,7 +2313,7 @@ const Dashboard = {
     const assignControl = !s.canAssign
       ? `<span class="assignment-locked">${this.icon("database")} <span>${this.escapeHtml(s.sourceLabel || "Riwayat SRIKANDI")}</span></span>`
       : s.assignedTo
-      ? `<span class="assignment-locked">${this.icon("checkCircle")} <span>${s.assignmentSource === "spreadsheet" ? "Sudah dikoordinasikan" : "Sudah ditugaskan"}</span></span>`
+      ? `<span class="assignment-locked">${this.icon("checkCircle")} <span>${s.assignmentSource === "spreadsheet" ? "Sudah dikoordinasikan" : "Sudah diberi tugas"}</span></span>`
       : `
           <div class="assign-inline">
             <select class="filter-select" id="assign-${id}">
@@ -1417,31 +2328,17 @@ const Dashboard = {
 
     return `
       <tr>
-        <td>${number}</td>
-        <td class="mono-small">${this.escapeHtml(this.suratNumber(s))}</td>
-        <td>
-          <div class="perihal">${this.escapeHtml(this.suratTitle(s))}</div>
-          <div class="institusi">
-            ${this.escapeHtml(this.suratSubtitle(s))}
-            ${s.sourceLabel ? `<span class="source-chip">${this.escapeHtml(s.sourceLabel)}</span>` : ""}
-          </div>
-        </td>
-        <td>
-          <div class="perihal">${this.escapeHtml(this.suratOriginName(s))}</div>
-          <div class="institusi">${this.escapeHtml(this.suratOriginMeta(s))}</div>
-        </td>
+        <td class="table-number">${number}</td>
+        <td>${this.badge(this.suratTypeLabel(s))}</td>
+        <td>${this.renderSuratNaskahCell(s)}</td>
         <td>${this.formatDate(this.suratDate(s))}</td>
         <td>${this.escapeHtml(this.completionDurationLabel(s))}</td>
         <td>${this.workflowBadge(s)}</td>
-        <td>
-          <div class="read-state">
-            ${this.readBadge(s)}
-            ${s.tanggalDilihat ? `<span class="read-time">${this.formatDateTime(s.tanggalDilihat)}</span>` : ""}
-          </div>
-        </td>
+        <td>${this.readStatusCell(s)}</td>
+        <td>${this.renderProcessStatusCell(s)}</td>
         <td>${s.assignedTo ? this.escapeHtml(assignedLabel || s.assignedTo) : '<span class="muted">-</span>'}</td>
         <td>${assignControl}</td>
-        <td>
+        <td class="actions-cell">
           <button class="btn btn-sm btn-outline" onclick="Dashboard.showDetail('${id}')">
             ${this.icon("fileText")}
             <span>Detail</span>
@@ -1455,20 +2352,15 @@ const Dashboard = {
       const id = this.escapeAttr(s.id);
       return `
         <tr>
-          <td>${startIdx + index + 1}</td>
-          <td class="mono-small">${this.escapeHtml(this.suratNumber(s))}</td>
-          <td>
-            <div class="perihal">${this.escapeHtml(this.suratTitle(s))}</div>
-            <div class="institusi">${this.escapeHtml(this.suratSubtitle(s))}</div>
-          </td>
-          <td>
-            <div class="perihal">${this.escapeHtml(this.suratOriginName(s))}</div>
-            <div class="institusi">${this.escapeHtml(this.suratOriginMeta(s))}</div>
-          </td>
+          <td class="table-number">${startIdx + index + 1}</td>
+          <td>${this.badge(this.suratTypeLabel(s))}</td>
+          <td>${this.renderSuratNaskahCell(s)}</td>
           <td>${this.formatDate(this.suratDate(s))}</td>
           <td>${this.escapeHtml(this.completionDurationLabel(s))}</td>
           <td>${this.workflowBadge(s)}</td>
-          <td>
+          <td>${this.readStatusCell(s)}</td>
+          <td>${this.renderProcessStatusCell(s)}</td>
+          <td class="actions-cell">
             <div class="row-actions">
               <button class="btn btn-sm btn-outline" onclick="Dashboard.showDetail('${id}')">
                 ${this.icon("fileText")}
@@ -1485,35 +2377,127 @@ const Dashboard = {
     }).join("");
   },
 
+  renderStaffTaskRows(data, startIdx = 0) {
+    if (!data.length) {
+      return `
+        <tr>
+          <td colspan="9">
+            ${this.renderEmptyState("clipboardList", "Tidak ada tugas pada filter ini", "Pilih status lain untuk melihat tugas staff.")}
+          </td>
+        </tr>`;
+    }
+
+    return data.map((item, index) => {
+      const isLog = item.detailType === "log" || item.processSource === "SRIKANDI";
+      const id = this.escapeAttr(item.id);
+      const statusKey = this.getStaffTaskStatusKey(item);
+      const detailAction = isLog
+        ? `Dashboard.showLogDetail('${id}')`
+        : `Dashboard.showDetail('${id}')`;
+      return `
+        <tr>
+          <td class="table-number">${startIdx + index + 1}</td>
+          <td>${this.badge(item.detailSource || this.suratTypeLabel(item))}</td>
+          <td>${this.renderSuratNaskahCell(item)}</td>
+          <td>${this.formatDate(this.suratDate(item))}</td>
+          <td>${this.escapeHtml(this.completionDurationLabel(item))}</td>
+          <td>${this.readStatusCell(item)}</td>
+          <td>
+            <div class="process-status-cell">
+              ${this.badge(item.processStatus || this.suratProcessStatus(item))}
+              <span>${this.escapeHtml(item.processSource || this.suratProcessSource(item))}</span>
+            </div>
+          </td>
+          <td>${this.renderLastStatusCell(item)}</td>
+          <td class="actions-cell">
+            <div class="row-actions">
+              <button class="btn btn-sm btn-outline" onclick="${detailAction}">
+                ${this.icon("fileText")}
+                <span>Detail</span>
+              </button>
+              ${!isLog && statusKey !== "done" ? `
+                <button class="btn btn-sm btn-success" onclick="Dashboard.showStatusModal('${id}')">
+                  ${this.icon("play")}
+                  <span>Tindak Lanjut</span>
+                </button>` : ""}
+            </div>
+          </td>
+        </tr>`;
+    }).join("");
+  },
+
+  renderStaffHistoryRows(items = []) {
+    if (!items.length) {
+      return `
+        <tr>
+          <td colspan="7">
+            ${this.renderEmptyState("clipboardList", "Belum ada history", "Riwayat aktivitas/tugas staff akan muncul setelah ada data.")}
+          </td>
+        </tr>`;
+    }
+
+    return items.map((item, index) => {
+      const isLog = item.detailType === "log" || item.processSource === "SRIKANDI";
+      const id = this.escapeAttr(item.id);
+      const detailAction = isLog
+        ? `Dashboard.showLogDetail('${id}')`
+        : `Dashboard.showDetail('${id}')`;
+      return `
+        <tr>
+          <td class="table-number">${index + 1}</td>
+          <td>${this.renderSuratNaskahCell(item)}</td>
+          <td>${this.escapeHtml(item.detailSource || this.suratTypeLabel(item))}</td>
+          <td>${this.badge(item.processStatus || this.suratProcessStatus(item))}</td>
+          <td>${this.renderLastStatusCell(item)}</td>
+          <td>${this.escapeHtml(item.processSource || this.suratProcessSource(item))}</td>
+          <td class="actions-cell">
+            <button class="btn btn-sm btn-outline" onclick="${detailAction}">
+              ${this.icon("fileText")}
+              <span>Detail</span>
+            </button>
+          </td>
+        </tr>`;
+    }).join("");
+  },
+
   exportSuratExcel() {
     const staffList = DataLoader.getStaffList();
     const staffName = (id) => staffList.find((staff) => staff.id === id)?.nama || id || "";
-    const rows = this.getFilteredSuratList().map((item, index) => [
-      index + 1,
-      this.suratNumber(item),
-      this.suratTitle(item),
-      this.suratOriginName(item),
-      item.institusi || item.asalKampus || "",
-      item.jabatanPengirim || "",
-      this.formatDate(this.suratDate(item)),
-      item.statusWorkflow || "",
-      this.readStatusInfo(item).label,
-      staffName(item.assignedTo),
-      this.completionDurationLabel(item),
-      item.instruksi || "",
-      (item.catatan || []).map((catatan) => `${catatan.oleh || "-"}: ${catatan.text || ""}`).join(" | ")
-    ]);
+    const rows = this.getFilteredSuratList().map((item, index) => {
+      const origin = this.suratOriginParts(item);
+      return [
+        index + 1,
+        this.suratTypeLabel(item),
+        this.suratNumber(item),
+        this.suratTitle(item),
+        origin.nama,
+        origin.jabatan,
+        origin.instansi,
+        this.formatDate(this.suratDate(item)),
+        this.displayStatusLabel(item.statusWorkflow || ""),
+        this.readStatusInfo(item).label,
+        this.suratProcessStatus(item),
+        this.suratProcessSource(item),
+        staffName(item.assignedTo),
+        this.completionDurationLabel(item),
+        item.instruksi || "",
+        (item.catatan || []).map((catatan) => `${catatan.oleh || "-"}: ${catatan.text || ""}`).join(" | ")
+      ];
+    });
 
     this.exportCsv("naskah-surat", [
       "No",
+      "Jenis",
       "Nomor Surat",
       "Naskah",
       "Nama Pengirim",
-      "Instansi Pengirim",
       "Jabatan Pengirim",
+      "Instansi Pengirim",
       "Tanggal",
       "Tindak Lanjut",
       "Status Baca",
+      "Status Proses",
+      "Sumber Status Proses",
       "Staff",
       "Jangka Waktu",
       "Instruksi",
@@ -1525,11 +2509,14 @@ const Dashboard = {
     const rows = this.getFilteredLogList().map((log, index) => [
       index + 1,
       DataLoader.getKoordinasiLogType(log).label,
-      log.nomorNaskah || "",
-      log.perihal || "",
-      log.asalKampus || "",
+      [
+        log.perihal || "-",
+        `Asal: ${log.asalKampus || log.institusi || log.namaPengirim || "-"}`,
+        `Nomor Naskah: ${log.nomorSurat || log.nomorNaskah || "-"}`
+      ].join("\n"),
       log.dari || "",
       (log.staffNames || []).join(", ") || log.kepada || "",
+      this.formatDate(log.tanggalDisposisiRaw || log.tanggalDisposisi || log.tanggalKoordinasiRaw || log.tanggalKoordinasi),
       log.status || "",
       this.formatDateTime(log.tanggalKoordinasiRaw || log.tanggalKoordinasi),
       log.statusBaca || "",
@@ -1539,11 +2526,10 @@ const Dashboard = {
     this.exportCsv("log-koordinasi", [
       "No",
       "Jenis",
-      "Nomor Naskah",
-      "Perihal",
-      "Asal Kampus",
+      "Naskah Surat",
       "Dari",
       "Kepada",
+      "Tanggal Disposisi",
       "Status",
       "Dikoordinasikan",
       "Status Baca",
@@ -1552,20 +2538,23 @@ const Dashboard = {
   },
 
   exportKoordinasiMasukExcel() {
-    const rows = this.getFilteredKoordinasiMasukList().map((item, index) => [
-      index + 1,
-      item.nomorNaskah || "",
-      item.perihal || "",
-      item.asalKampus || item.institusi || "",
-      item.dari || "",
-      DataLoader.getKoordinasiLintasRecipients(item)
-        .map((recipient) => [recipient.nama, recipient.jabatan, recipient.organisasi_nama].filter(Boolean).join(" - "))
-        .join(" | "),
-      this.formatDateTime(item.tanggalKoordinasiRaw || item.tanggalKoordinasi),
-      item.status || "",
-      item.statusBaca || "",
-      item.pesan || ""
-    ]);
+    const rows = this.getFilteredKoordinasiMasukList().map((item, index) => {
+      const status = this.getKoordinasiLintasStatusInfo(item);
+      return [
+        index + 1,
+        item.nomorNaskah || "",
+        item.perihal || "",
+        item.asalKampus || item.institusi || "",
+        item.dari || "",
+        DataLoader.getKoordinasiLintasRecipients(item)
+          .map((recipient) => [recipient.nama, recipient.jabatan, recipient.organisasi_nama].filter(Boolean).join(" - "))
+          .join(" | "),
+        this.formatDateTime(item.tanggalKoordinasiRaw || item.tanggalKoordinasi),
+        status.read.label,
+        status.finish.label,
+        item.pesan || ""
+      ];
+    });
 
     this.exportCsv("koordinasi-lintas-kerja", [
       "No",
@@ -1574,9 +2563,9 @@ const Dashboard = {
       "Asal Kampus",
       "Dari",
       "Ketua Tujuan",
-      "Tanggal",
-      "Status",
+      "Waktu di Koordinasikan",
       "Status Baca",
+      "Status Selesai",
       "Catatan"
     ], rows);
   },
@@ -1607,7 +2596,10 @@ const Dashboard = {
   renderPagination(totalPages) {
     if (totalPages <= 1) return "";
     let html = '<div class="pagination">';
-    if (this.currentPage > 1) html += `<button class="page-btn" onclick="Dashboard.goPage(${this.currentPage - 1})">&lt;</button>`;
+    if (this.currentPage > 1) {
+      html += `<button class="page-btn page-btn-wide" onclick="Dashboard.goPage(1)">First Page</button>`;
+      html += `<button class="page-btn" onclick="Dashboard.goPage(${this.currentPage - 1})">&lt;</button>`;
+    }
 
     const start = Math.max(1, this.currentPage - 2);
     const end = Math.min(totalPages, start + 4);
@@ -1615,7 +2607,10 @@ const Dashboard = {
       html += `<button class="page-btn ${page === this.currentPage ? "active" : ""}" onclick="Dashboard.goPage(${page})">${page}</button>`;
     }
 
-    if (this.currentPage < totalPages) html += `<button class="page-btn" onclick="Dashboard.goPage(${this.currentPage + 1})">&gt;</button>`;
+    if (this.currentPage < totalPages) {
+      html += `<button class="page-btn" onclick="Dashboard.goPage(${this.currentPage + 1})">&gt;</button>`;
+      html += `<button class="page-btn page-btn-wide" onclick="Dashboard.goPage(${totalPages})">Last Page</button>`;
+    }
     return `${html}</div>`;
   },
 
@@ -1629,7 +2624,7 @@ const Dashboard = {
   },
 
   goPage(page) {
-    this.currentPage = page;
+    this.currentPage = Math.max(1, Number(page) || 1);
     if (this.currentView === "koordinasi") {
       this.renderKoordinasi();
       return;
@@ -1638,13 +2633,27 @@ const Dashboard = {
       this.refreshKoordinasiMasukTable();
       return;
     }
+    const statusRoutes = {
+      taskTodo: "todo",
+      taskProcess: "process",
+      taskPending: "pending",
+      taskDone: "done"
+    };
+    if (statusRoutes[this.currentView]) {
+      this.renderStaffStatusPage(statusRoutes[this.currentView]);
+      return;
+    }
+    if (this.currentView === "cariSurat") {
+      this.renderCariSuratPage();
+      return;
+    }
     this.refreshSuratTable();
   },
 
   async assignSurat(suratId) {
     const surat = DataLoader.getSuratById(suratId);
     if (surat.canAssign === false) {
-      alert("Data ini berasal dari riwayat SRIKANDI, jadi tidak bisa ditugaskan ulang dari TEMAN SRIKANDI.");
+      alert("Data ini berasal dari riwayat SRIKANDI, jadi tidak bisa diberi tugas ulang dari TEMAN SRIKANDI.");
       this.refreshSuratTable();
       return;
     }
@@ -1684,16 +2693,18 @@ const Dashboard = {
     const isAdmin = this.session.role === "admin";
     const staff = s.assignedTo ? DataLoader.getStaffById(s.assignedTo) : null;
     const modal = document.getElementById("mainModal");
+    const origin = this.suratOriginParts(s);
 
     modal.querySelector(".modal-header h3").textContent = "Detail Surat";
     modal.querySelector(".modal-body").innerHTML = `
       <div class="detail-grid">
         ${this.detailRow("ID Surat", s.id)}
+        ${this.detailRow("Jenis", this.suratTypeLabel(s))}
         ${this.detailRow("Nomor Surat", this.suratNumber(s))}
         ${this.detailRow("Perihal", this.suratTitle(s), true)}
-        ${this.detailRow("Asal Surat", this.suratOriginName(s))}
-        ${this.detailRow("Instansi Pengirim", s.institusi || s.asalKampus || "-")}
-        ${this.detailRow("Jabatan Pengirim", s.jabatanPengirim || "-")}
+        ${this.detailRow("Nama Pengirim", origin.nama || "-")}
+        ${this.detailRow("Jabatan Pengirim", origin.jabatan || "-")}
+        ${this.detailRow("Instansi Pengirim", origin.instansi || "-")}
         ${this.detailRow("Tanggal Naskah", this.formatDate(this.suratDate(s)))}
         ${this.detailRow("Tanggal Disposisi", this.formatDate(s.tanggalDisposisi))}
         ${this.detailRow("Jangka Waktu", this.completionDurationLabel(s))}
@@ -1713,8 +2724,16 @@ const Dashboard = {
           </div>
         </div>
         <div class="detail-row">
-          <div class="detail-label">${s.assignmentSource === "spreadsheet" ? "Dikoordinasikan Kepada" : "Ditugaskan Kepada"}</div>
-          <div class="detail-value">${staff ? this.escapeHtml(staff.nama) : '<span class="muted">Belum ditugaskan</span>'}</div>
+          <div class="detail-label">Status Proses</div>
+          <div class="detail-value">
+            ${this.badge(this.suratProcessStatus(s))}
+            <div class="small-muted">${this.escapeHtml(this.suratProcessSource(s) === "WhatsApp" ? "Sumber: WhatsApp" : "Sumber: sistem")}</div>
+          </div>
+        </div>
+        ${this.detailRow("Status Terakhir", this.statusLastText(s))}
+        <div class="detail-row">
+          <div class="detail-label">${s.assignmentSource === "spreadsheet" ? "Dikoordinasikan Kepada" : "Tugas Kepada"}</div>
+          <div class="detail-value">${staff ? this.escapeHtml(staff.nama) : '<span class="muted">Belum ada tugas</span>'}</div>
         </div>
         ${s.link ? `
           <div class="detail-row detail-full">
@@ -1769,26 +2788,25 @@ const Dashboard = {
           ${this.icon("cornerUpLeft")}
           <span>Kembalikan</span>
         </button>
-        <button class="btn btn-sm btn-outline" onclick="Dashboard.changeStatus('${id}','Di-WA')">
-          ${this.icon("note")}
-          <span>Di-WA</span>
-        </button>
-        <button class="btn btn-sm btn-warning" onclick="Dashboard.changeStatus('${id}','Pending Proses')">
-          ${this.icon("hourglass")}
-          <span>Pending</span>
-        </button>
-        <button class="btn btn-sm btn-success" onclick="Dashboard.changeStatus('${id}','Diproses')">
-          ${this.icon("play")}
-          <span>Proses</span>
-        </button>
-        <button class="btn btn-sm btn-primary" onclick="Dashboard.changeStatus('${id}','Selesai')">
-          ${this.icon("checkCircle")}
-          <span>Selesai</span>
-        </button>`;
+        ${this.renderStatusActionButtons(id)}`;
     }
 
     modal.querySelector(".modal-footer").innerHTML = footer;
     modal.classList.add("show");
+  },
+
+  renderStatusActionButtons(suratId) {
+    const allowedTones = new Set(["primary", "secondary", "outline", "success", "warning"]);
+    return DataLoader.getProcessStatuses()
+      .map((status) => {
+        const tone = allowedTones.has(status.tone) ? status.tone : "secondary";
+        return `
+          <button class="btn btn-sm btn-${this.escapeAttr(tone)}" onclick="Dashboard.changeStatus('${this.escapeAttr(suratId)}','${this.escapeAttr(status.value)}')">
+            ${this.icon(status.icon || "settings")}
+            <span>${this.escapeHtml(status.label)}</span>
+          </button>`;
+      })
+      .join("");
   },
 
   detailRow(label, value, full = false) {
@@ -1893,19 +2911,26 @@ const Dashboard = {
     }
 
     if (this.logStatusFilter !== "all") {
-      logs = logs.filter((log) => String(log.status || "").toLowerCase() === this.logStatusFilter.toLowerCase());
+      const filterKey = this.logStatusFilter.toLowerCase();
+      logs = logs.filter((log) => (
+        this.getLogStatusLabels(log)
+          .map((status) => String(status || "").toLowerCase())
+          .includes(filterKey)
+      ));
     }
 
     if (this.logSearchQuery) {
       logs = logs.filter((log) => {
         const haystack = [
           log.nomorNaskah,
+          log.nomorSurat,
           log.perihal,
           log.asalKampus,
           log.dari,
           log.kepada,
           (log.staffNames || []).join(" "),
           log.status,
+          this.logRecipientStatusText(log),
           log.pesan,
           log.tanggalKoordinasi
         ].join(" ").toLowerCase();
@@ -1916,13 +2941,27 @@ const Dashboard = {
     return logs;
   },
 
+  logNaskahAsal(log = {}) {
+    return log.asalKampus || log.institusi || log.namaPengirim || log.asalSurat || "-";
+  },
+
+  logTanggalDisposisi(log = {}) {
+    return log.tanggalDisposisiRaw ||
+      log.tanggalDisposisi ||
+      log.tanggalKoordinasiRaw ||
+      log.tanggalKoordinasi ||
+      "";
+  },
+
   renderKoordinasi() {
     let logs = DataLoader.getLogKoordinasi();
     const body = document.getElementById("contentBody");
     const totalLogs = logs.length;
     const breakdown = DataLoader.getLogKoordinasiBreakdown();
     const staffList = DataLoader.getStaffList();
-    const logStatuses = Array.from(new Set(logs.map((log) => log.status).filter(Boolean))).sort((a, b) => a.localeCompare(b));
+    const logStatuses = Array.from(new Set(
+      logs.flatMap((log) => this.getLogStatusLabels(log)).filter(Boolean)
+    )).sort((a, b) => a.localeCompare(b));
     logs = this.getFilteredLogList();
 
     const totalPages = Math.ceil(logs.length / this.logPerPage);
@@ -1932,6 +2971,10 @@ const Dashboard = {
     const end = Math.min(start + pageData.length, logs.length);
 
     body.innerHTML = `
+      <div class="dashboard-metric-strip fade-in log-summary-strip">
+        ${this.renderMetricChip("yellow", "Jumlah Lintas Kerja", breakdown.lintas, "send")}
+        ${this.renderMetricChip("purple", "Jumlah Internal", breakdown.internal, "users")}
+      </div>
       <div class="table-card slide-up">
         <div class="table-header table-header-log">
           <div class="table-title-block">
@@ -1942,7 +2985,7 @@ const Dashboard = {
           <div class="table-filters log-filter-toolbar">
             <div class="filter-input">
               ${this.icon("search")}
-              <input type="text" placeholder="Cari nomor, perihal, unit, catatan" id="logSearchInput" value="${this.escapeAttr(this.logSearchQuery)}" onkeydown="if(event.key==='Enter'){event.preventDefault();Dashboard.onLogSearch(this.value)}">
+              <input type="text" placeholder="Cari nomor surat, perihal, unit, catatan" id="logSearchInput" value="${this.escapeAttr(this.logSearchQuery)}" onkeydown="if(event.key==='Enter'){event.preventDefault();Dashboard.onLogSearch(this.value)}">
             </div>
             <label class="select-shell">
               ${this.icon("send")}
@@ -1975,25 +3018,38 @@ const Dashboard = {
         ${pageData.length ? `
           <div class="table-scroll">
             <table class="data-table log-table">
-              <thead><tr><th>No</th><th>Jenis</th><th>Nomor Naskah</th><th>Perihal</th><th>Asal Kampus</th><th>Dari</th><th>Kepada</th><th>Status</th><th>Dikoordinasikan</th><th>Aksi</th></tr></thead>
-              <tbody>${pageData.map((log, index) => `
-                <tr>
-                  <td>${start + index + 1}</td>
-                  <td>${this.badge(DataLoader.getKoordinasiLogType(log).label)}</td>
-                  <td class="mono-small">${this.escapeHtml(log.nomorNaskah || "-")}</td>
-                  <td><div class="perihal">${this.escapeHtml(log.perihal || "-")}</div></td>
-                  <td class="small-muted">${this.escapeHtml(log.asalKampus || log.institusi || "-")}</td>
-                  <td class="small-muted">${this.escapeHtml(log.dari || "-")}</td>
-                  <td class="small-muted">${this.escapeHtml((log.staffNames || []).join(", ") || "-")}</td>
-                  <td>${this.badge(log.status || "Koordinasi")}</td>
-                  <td>${this.formatDateTime(log.tanggalKoordinasiRaw || log.tanggalKoordinasi)}</td>
-                  <td>
-                    <button class="btn btn-sm btn-outline" onclick="Dashboard.showLogDetail('${this.escapeAttr(log.id)}')">
-                      ${this.icon("fileText")}
-                      <span>Detail</span>
-                    </button>
-                  </td>
-                </tr>`).join("")}</tbody>
+              <thead><tr><th>No</th><th>Jenis</th><th>Naskah Surat</th><th>Alur Koordinasi</th><th>Tanggal Disposisi</th><th>Status</th><th>Dikoordinasikan</th><th>Aksi</th></tr></thead>
+              <tbody>${pageData.map((log, index) => {
+                const nomorNaskah = log.nomorSurat || log.nomorNaskah || "-";
+                const asal = this.logNaskahAsal(log);
+                return `
+                  <tr>
+                    <td>${start + index + 1}</td>
+                    <td>${this.badge(DataLoader.getKoordinasiLogType(log).label)}</td>
+                    <td>
+                      <div class="log-naskah-cell">
+                        <strong>${this.escapeHtml(log.perihal || "-")}</strong>
+                        <span>Asal: ${this.escapeHtml(asal)}</span>
+                        <span>Nomor Naskah: ${this.escapeHtml(nomorNaskah)}</span>
+                      </div>
+                    </td>
+                    <td>
+                      <div class="log-flow-cell">
+                        <div><span>Dari</span><strong>${this.escapeHtml(log.dari || "-")}</strong></div>
+                        <div><span>Kepada</span><strong>${this.escapeHtml((log.staffNames || []).join(", ") || "-")}</strong></div>
+                      </div>
+                    </td>
+                    <td>${this.formatDate(this.logTanggalDisposisi(log))}</td>
+                    <td>${this.logRecipientStatusHtml(log)}</td>
+                    <td>${this.formatDateTime(log.tanggalKoordinasiRaw || log.tanggalKoordinasi)}</td>
+                    <td>
+                      <button class="btn btn-sm btn-outline" onclick="Dashboard.showLogDetail('${this.escapeAttr(log.id)}')">
+                        ${this.icon("fileText")}
+                        <span>Detail</span>
+                      </button>
+                    </td>
+                  </tr>`;
+              }).join("")}</tbody>
             </table>
           </div>
           ${this.renderPagination(totalPages)}` : this.renderEmptyState(
@@ -2015,6 +3071,7 @@ const Dashboard = {
     const log = DataLoader.getLogKoordinasi().find((item) => item.id === logId);
     if (!log) return;
 
+    const recipientStatuses = this.getLogRecipientStatusItems(log);
     const modal = document.getElementById("mainModal");
     modal.querySelector(".modal-header h3").textContent = "Detail Log Koordinasi";
     modal.querySelector(".modal-body").innerHTML = `
@@ -2023,26 +3080,27 @@ const Dashboard = {
         ${this.detailRow("Asal Kampus", log.asalKampus || "-")}
         ${this.detailRow("Dari", log.dari || "-")}
         ${this.detailRow("Kepada", (log.staffNames || []).join(", ") || log.kepada || "-", true)}
-        ${this.detailRow("Status", log.status || "-")}
+        ${this.detailRow("Status", this.displayStatusLabel(log.status || "-"))}
+        ${this.detailRow("Status Terakhir", this.statusLastText(log))}
         ${this.detailRow("Status Baca", log.statusBaca || "-")}
         ${this.detailRow("Dilihat Pada", log.tanggalDilihatRaw ? this.formatDateTime(log.tanggalDilihatRaw) : this.formatDateTime(log.tanggalDilihat))}
+        ${this.detailRow("Tanggal Disposisi", this.formatDate(this.logTanggalDisposisi(log)))}
         ${this.detailRow("Dikoordinasikan Pada", this.formatDateTime(log.tanggalKoordinasiRaw || log.tanggalKoordinasi))}
         ${this.detailRow("Perihal", log.perihal || "-", true)}
         ${this.detailRow("Catatan", log.pesan || "-", true)}
-        ${(log.recipientDetails || []).length ? `
+        ${recipientStatuses.length ? `
           <div class="detail-row detail-full">
-            <div class="detail-label">Staff yang Dikoordinasikan</div>
+            <div class="detail-label">Kasi yang Dikoordinasikan</div>
             <div class="detail-value">
               <div class="recipient-list">
-                ${log.recipientDetails.map((item) => `
+                ${recipientStatuses.map((item) => `
                   <div class="recipient-item">
                     <div>
-                      <strong>${this.escapeHtml(item.user_nama || "-")}</strong>
-                      <span>${this.escapeHtml(item.jabatan_nama || item.organisasi_nama || "-")}</span>
+                      <strong>${this.escapeHtml(item.nama || "-")}</strong>
+                      <span>${this.escapeHtml(item.jabatan || item.organisasi_nama || "-")}</span>
                     </div>
                     <div class="recipient-badges">
                       ${this.badge(item.status || "Koordinasi")}
-                      ${this.badge(item.is_read === true ? "Sudah Dibaca" : item.is_read === false ? "Belum Dibaca" : "Baca -")}
                     </div>
                   </div>`).join("")}
               </div>
@@ -2064,9 +3122,283 @@ const Dashboard = {
     modal.classList.add("show");
   },
 
+  getStaffWorkloadDetail(staffId) {
+    const staff = DataLoader.getStaffList().find((item) => item.id === staffId);
+    if (!staff) return null;
+
+    const workload = DataLoader.getStaffWorkload().find((item) => item.id === staffId) || {
+      ...staff,
+      total: 0,
+      ditugaskan: 0,
+      diproses: 0,
+      pending: 0,
+      belumSelesai: 0,
+      selesai: 0
+    };
+    const staffKey = DataLoader.normalizeLookup(staff.nama);
+    const manualItems = DataLoader.getSuratMasuk()
+      .filter((item) => item.assignedTo === staff.id && item.assignmentSource !== "spreadsheet")
+      .map((item) => ({
+        ...item,
+        detailType: "surat",
+        detailSource: "Tugas Manual",
+        processStatus: this.suratProcessStatus(item),
+        processSource: this.suratProcessSource(item),
+        statusUpdatedAt: this.statusUpdatedAt(item)
+      }));
+    const logItems = DataLoader.getLogKoordinasi()
+      .filter((log) => DataLoader.resolveStaffIdByNames([staff], log.staffNames || []) === staff.id)
+      .map((log) => {
+        const recipient = this.getLogRecipientStatusItems(log).find((item) => DataLoader.normalizeLookup(item.nama) === staffKey);
+        const status = recipient?.status || log.status || "Koordinasi";
+        const processStatus = recipient?.statusProses || recipient?.status_proses || log.statusProses || log.status_process || status;
+        const statusUpdatedAt = this.latestStatusMoment([
+          recipient?.updatedAt,
+          recipient?.tanggalSelesai,
+          recipient?.tanggalDibaca,
+          log.updatedAt,
+          log.tanggalKoordinasiRaw,
+          log.tanggalKoordinasi,
+          log.tanggalDisposisiRaw,
+          log.tanggalDisposisi
+        ]);
+        return {
+          id: log.id,
+          nomorNaskah: log.nomorNaskah,
+          nomorSurat: log.nomorSurat,
+          perihal: log.perihal,
+          institusi: log.asalKampus,
+          asalKampus: log.asalKampus,
+          namaPengirim: log.namaPengirim,
+          jabatanPengirim: log.jabatanPengirim,
+          tanggalKoordinasi: log.tanggalKoordinasiRaw || log.tanggalKoordinasi,
+          tanggalNaskah: log.tanggalKoordinasiRaw || log.tanggalKoordinasi,
+          statusBaca: log.statusBaca,
+          tanggalDilihat: log.tanggalDilihatRaw || log.tanggalDilihat,
+          detailType: "log",
+          detailSource: DataLoader.isLintasKoordinasiLog(log) ? "Lintas Kerja" : "Koordinasi Internal",
+          processStatus: this.staffProcessStatus(processStatus, log),
+          processSource: recipient?.statusProses || log.statusProses ? "WhatsApp" : "SRIKANDI",
+          statusUpdatedAt,
+          updatedAt: statusUpdatedAt,
+          rawStatus: status
+        };
+      });
+    const items = [...manualItems, ...logItems].sort((a, b) => {
+      const bTime = this.parseTimeValue(b.updatedAt || b.tanggalKoordinasi || b.tanggalNaskah)?.getTime() || 0;
+      const aTime = this.parseTimeValue(a.updatedAt || a.tanggalKoordinasi || a.tanggalNaskah)?.getTime() || 0;
+      return bTime - aTime;
+    });
+
+    return {
+      staff,
+      counts: {
+        tugasBaru: workload.ditugaskan || 0,
+        sedangDiproses: workload.diproses || 0,
+        pending: workload.pending || 0,
+        belumSelesai: workload.belumSelesai || 0,
+        selesai: workload.selesai || 0,
+        total: workload.total || 0
+      },
+      items
+    };
+  },
+
+  staffProcessSource(status, item = {}) {
+    const key = DataLoader.normalizeLookup([
+      status,
+      (item.riwayat || []).map((history) => `${history.aksi || ""} ${history.detail || ""}`).join(" "),
+      (item.catatan || []).map((note) => note.text || "").join(" ")
+    ].join(" "));
+    return key.includes("wa") || key.includes("whatsapp") ? "WhatsApp" : "TEMAN SRIKANDI";
+  },
+
+  staffProcessStatus(status, item = {}) {
+    const raw = String(status || "").trim();
+    const historyText = (item.riwayat || []).map((history) => `${history.aksi || ""} ${history.detail || ""}`).join(" ");
+    const noteText = (item.catatan || []).map((note) => note.text || "").join(" ");
+    const key = DataLoader.normalizeLookup([raw, historyText, noteText].join(" "));
+    const configured = DataLoader.getProcessStatuses().find((processStatus) => (
+      DataLoader.normalizeLookup(processStatus.value) === DataLoader.normalizeLookup(raw) ||
+      DataLoader.normalizeLookup(processStatus.label) === DataLoader.normalizeLookup(raw)
+    ));
+    if (configured) return configured.label;
+
+    if (key.includes("selesai") && !key.includes("belum")) return "Selesai";
+    if (key.includes("belum") && key.includes("selesai")) return "Belum Selesai";
+    if (key.includes("pending")) return "Pending";
+    if (key.includes("wa") || key.includes("whatsapp")) return "Di-WA";
+    if (key.includes("proses") || key.includes("diproses")) return "Sedang Diproses";
+    if (key.includes("ditugaskan") || key.includes("koordinasi") || key.includes("baru") || key.includes("belum dikerjakan")) return "Belum Dikerjakan";
+    return this.displayStatusLabel(raw || "Belum Dikerjakan");
+  },
+
+  showStaffWorkloadDetail(staffId) {
+    const detail = this.getStaffWorkloadDetail(staffId);
+    if (!detail) return;
+
+    const modal = document.getElementById("mainModal");
+    modal.querySelector(".modal-header h3").textContent = `Detail Beban Kerja - ${this.firstName(detail.staff.nama)}`;
+    modal.querySelector(".modal-body").innerHTML = `
+      <div class="workload-detail-head">
+        <div>
+          <p class="eyebrow">Beban kerja staff</p>
+          <h3>${this.escapeHtml(detail.staff.nama)}</h3>
+          <span>${this.escapeHtml(detail.staff.jabatan || "Staff")}</span>
+        </div>
+        <div class="workload-detail-total">
+          <span>Total</span>
+          <strong>${this.escapeHtml(detail.counts.total)}</strong>
+        </div>
+      </div>
+      ${this.renderWorkloadDetailCards(detail.counts)}
+      ${this.renderWorkloadProcessSummary(detail.items)}
+      ${this.renderWorkloadProcessTable(detail.items)}
+    `;
+    modal.querySelector(".modal-footer").innerHTML = `<button class="btn btn-sm btn-outline" onclick="Dashboard.closeModal()">Tutup</button>`;
+    modal.classList.add("show");
+  },
+
+  renderWorkloadDetailCards(counts) {
+    const cards = [
+      ["Belum Dikerjakan", counts.tugasBaru, "hourglass", "red"],
+      ["Sedang Diproses", counts.sedangDiproses, "settings", "purple"],
+      ["Pending", counts.pending, "hourglass", "yellow"],
+      ["Belum Selesai", counts.belumSelesai, "rotateCcw", "red"],
+      ["Selesai", counts.selesai, "checkCircle", "green"],
+      ["Total", counts.total, "database", "blue"]
+    ];
+
+    return `
+      <div class="workload-detail-grid">
+        ${cards.map(([label, value, icon, tone]) => `
+          <div class="workload-detail-card ${this.escapeAttr(tone)}">
+            <span>${this.icon(icon)}</span>
+            <div>
+              <small>${this.escapeHtml(label)}</small>
+              <strong>${this.escapeHtml(value)}</strong>
+            </div>
+          </div>`).join("")}
+      </div>`;
+  },
+
+  renderWorkloadProcessSummary(items) {
+    const counts = items.reduce((summary, item) => {
+      summary[item.processStatus] = (summary[item.processStatus] || 0) + 1;
+      return summary;
+    }, {});
+    const order = ["Di-WA", "Sedang Diproses", "Pending", "Belum Dikerjakan", "Belum Selesai", "Selesai"];
+    const visible = order.filter((label) => counts[label]);
+
+    return `
+      <div class="workload-process-panel">
+        <div>
+          <p class="eyebrow">Status proses WhatsApp</p>
+          <h4>Ringkasan Proses</h4>
+        </div>
+        <div class="workload-process-chips">
+          ${visible.length ? visible.map((label) => `
+            <span class="process-chip">
+              ${this.badge(label)}
+              <strong>${this.escapeHtml(counts[label])}</strong>
+            </span>`).join("") : '<span class="muted">Belum ada status proses.</span>'}
+        </div>
+      </div>`;
+  },
+
+  renderWorkloadProcessTable(items) {
+    if (!items.length) return this.renderEmptyState("clipboardList", "Belum ada beban kerja", "Staff ini belum memiliki naskah atau koordinasi.");
+
+    return `
+      <div class="workload-process-table">
+        <div class="table-scroll">
+          <table class="data-table compact-table">
+            <thead>
+              <tr><th>No</th><th>Naskah</th><th>Sumber</th><th>Status Proses</th><th>Status Terakhir</th><th>Status Dari</th></tr>
+            </thead>
+            <tbody>
+              ${items.slice(0, 20).map((item, index) => `
+                <tr>
+                  <td>${index + 1}</td>
+                  <td>
+                    <div class="perihal">${this.escapeHtml(this.suratTitle(item))}</div>
+                    <div class="institusi">${this.escapeHtml(item.nomorNaskah || item.institusi || "-")}</div>
+                  </td>
+                  <td>${this.escapeHtml(item.detailSource || "-")}</td>
+                  <td>${this.badge(item.processStatus)}</td>
+                  <td>${this.renderLastStatusCell(item)}</td>
+                  <td>${this.escapeHtml(item.processSource || "-")}</td>
+                </tr>`).join("")}
+            </tbody>
+          </table>
+        </div>
+        ${items.length > 20 ? `<div class="summary-note">Menampilkan 20 data terbaru dari ${this.escapeHtml(items.length)} beban kerja.</div>` : ""}
+      </div>`;
+  },
+
+  getWorkloadTotals(workload = []) {
+    return workload.reduce((summary, staff) => ({
+      staffAktif: summary.staffAktif + ((staff.total || 0) > 0 ? 1 : 0),
+      tugasBaru: summary.tugasBaru + (staff.ditugaskan || 0),
+      sedangDiproses: summary.sedangDiproses + (staff.diproses || 0),
+      pending: summary.pending + (staff.pending || 0),
+      belumSelesai: summary.belumSelesai + (staff.belumSelesai || 0),
+      selesai: summary.selesai + (staff.selesai || 0),
+      total: summary.total + (staff.total || 0)
+    }), {
+      staffAktif: 0,
+      tugasBaru: 0,
+      sedangDiproses: 0,
+      pending: 0,
+      belumSelesai: 0,
+      selesai: 0,
+      total: 0
+    });
+  },
+
+  renderWorkloadRecap(totals) {
+    const items = [
+      ["Belum Dikerjakan", totals.tugasBaru, "red"],
+      ["Sedang Diproses", totals.sedangDiproses, "purple"],
+      ["Pending", totals.pending, "yellow"],
+      ["Belum Selesai", totals.belumSelesai, "red"],
+      ["Selesai", totals.selesai, "green"],
+      ["Total", totals.total, "blue"]
+    ];
+
+    return `
+      <div class="workload-recap-sticky">
+        <div class="workload-recap-title">
+          <p class="eyebrow">Rekap beban kerja</p>
+          <strong>${this.escapeHtml(totals.staffAktif)} staff aktif</strong>
+        </div>
+        <div class="workload-recap-grid">
+          ${items.map(([label, value, tone]) => `
+            <div class="workload-recap-item ${this.escapeAttr(tone)}">
+              <span>${this.escapeHtml(label)}</span>
+              <strong>${this.escapeHtml(value)}</strong>
+            </div>`).join("")}
+        </div>
+      </div>`;
+  },
+
+  renderWorkloadTotalRow(totals) {
+    return `
+      <tr class="workload-total-row">
+        <td colspan="4">Total seluruh staff</td>
+        <td><span class="count-pill">${this.escapeHtml(totals.tugasBaru)}</span></td>
+        <td><span class="count-pill">${this.escapeHtml(totals.sedangDiproses)}</span></td>
+        <td><span class="count-pill">${this.escapeHtml(totals.pending)}</span></td>
+        <td><span class="count-pill">${this.escapeHtml(totals.belumSelesai)}</span></td>
+        <td><span class="count-pill">${this.escapeHtml(totals.selesai)}</span></td>
+        <td class="strong">${this.escapeHtml(totals.total)}</td>
+      </tr>`;
+  },
+
   renderStaffView() {
     const stats = DataLoader.getStats();
     const workload = DataLoader.getStaffWorkload();
+    const workloadTotals = this.getWorkloadTotals(workload);
     const latest = this.getRecentDataActivity().slice(0, 6);
     const body = document.getElementById("contentBody");
 
@@ -2080,8 +3412,8 @@ const Dashboard = {
       </section>
       <div class="stats-grid fade-in compact">
         ${this.renderStatCard("blue", "Total Naskah Historis", stats.totalSurat, "database")}
-        ${this.renderStatCard("green", "Naskah Aktif", stats.naskahSuratAktif, "inbox")}
-        ${this.renderStatCard("yellow", "Koordinasi Lintas Kerja", stats.koordinasiLintasKerja, "send")}
+        ${this.renderStatCard("green", "Belum Dikoordinasikan", stats.naskahSuratAktif, "inbox")}
+        ${this.renderStatCard("yellow", "Koordinasi Lintas Kerja", stats.koordinasiMasuk, "send")}
         ${this.renderStatCard("purple", "Koordinasi Internal", stats.koordinasiInternal, "users")}
         ${this.renderStatCard("red", "Belum Selesai", stats.belumSelesai, "hourglass")}
         ${this.renderStatCard("green", "Selesai", stats.sudahSelesai, "checkCircle")}
@@ -2107,21 +3439,28 @@ const Dashboard = {
           ${this.renderCoordinationSummary(stats)}
         </div>
       </div>
-      <div class="table-card slide-up">
+      <div class="table-card workload-card slide-up">
         <div class="table-header">
           <div>
             <p class="eyebrow">Beban kerja</p>
             <h3>Semua Naskah Masuk ke Staff</h3>
           </div>
         </div>
-        <div class="table-scroll">
-          <table class="data-table">
-            <thead><tr><th>No</th><th>Nama</th><th>Jabatan</th><th>Ditugaskan</th><th>Proses</th><th>Pending</th><th>Belum Selesai</th><th>Selesai</th><th>Total</th></tr></thead>
+        ${this.renderWorkloadRecap(workloadTotals)}
+        <div class="table-scroll workload-table-scroll">
+          <table class="data-table workload-table">
+            <thead><tr><th>No</th><th>Nama</th><th>Jabatan</th><th>Beban Kerja</th><th>Belum Dikerjakan</th><th>Sedang Diproses</th><th>Pending</th><th>Belum Selesai</th><th>Selesai</th><th>Total</th></tr></thead>
             <tbody>${workload.map((staff, index) => `
               <tr>
                 <td>${index + 1}</td>
                 <td>${this.escapeHtml(staff.nama)}</td>
                 <td class="small-muted">${this.escapeHtml(staff.jabatan)}</td>
+                <td>
+                  <button class="btn btn-sm btn-outline workload-detail-btn" onclick="Dashboard.showStaffWorkloadDetail('${this.escapeAttr(staff.id)}')">
+                    ${this.icon("clipboardList")}
+                    <span>Detail</span>
+                  </button>
+                </td>
                 <td><span class="count-pill">${staff.ditugaskan}</span></td>
                 <td><span class="count-pill">${staff.diproses}</span></td>
                 <td><span class="count-pill">${staff.pending || 0}</span></td>
@@ -2129,6 +3468,56 @@ const Dashboard = {
                 <td><span class="count-pill">${staff.selesai}</span></td>
                 <td class="strong">${staff.total}</td>
               </tr>`).join("")}</tbody>
+            <tfoot>${this.renderWorkloadTotalRow(workloadTotals)}</tfoot>
+          </table>
+        </div>
+      </div>`;
+  },
+
+  renderStaffHistoryPage() {
+    const body = document.getElementById("contentBody");
+    if (this.session.role === "admin") {
+      body.innerHTML = this.renderEmptyState("shield", "Halaman khusus staff", "History staff hanya tampil saat login sebagai staff.");
+      return;
+    }
+
+    const detail = this.getStaffWorkloadDetail(this.session.id) || {
+      staff: this.session,
+      counts: { total: 0 },
+      items: []
+    };
+    const items = detail.items || [];
+    const summary = this.getStaffTaskSummary(items);
+
+    body.innerHTML = `
+      <section class="workspace-intro fade-in">
+        <div>
+          <p class="eyebrow">History staff</p>
+          <h2>Riwayat Aktivitas dan Tugas Saya</h2>
+        </div>
+        <div class="intro-badge">${this.icon("clipboardList")} <span>${this.escapeHtml(this.firstName(this.session.nama))}</span></div>
+      </section>
+      <div class="stats-grid compact fade-in">
+        ${this.renderStatCard("blue", "Total", summary.total, "database")}
+        ${this.renderStatCard("red", "Belum Dikerjakan", summary.tugasBaru, "hourglass")}
+        ${this.renderStatCard("purple", "Sedang Diproses", summary.sedangDiproses, "settings")}
+        ${this.renderStatCard("yellow", "Pending", summary.pending, "hourglass")}
+        ${this.renderStatCard("red", "Belum Selesai", summary.belumSelesai, "rotateCcw")}
+        ${this.renderStatCard("green", "Selesai", summary.selesai, "checkCircle")}
+      </div>
+      <div class="table-card slide-up">
+        <div class="table-header">
+          <div>
+            <p class="eyebrow">Riwayat kerja</p>
+            <h3>History ${this.escapeHtml(this.firstName(this.session.nama))} (${items.length})</h3>
+          </div>
+        </div>
+        <div class="table-scroll staff-history-table-scroll">
+          <table class="data-table staff-history-table">
+            <thead>
+              <tr><th>No</th><th>Naskah Surat</th><th>Sumber</th><th>Status Proses</th><th>Status Terakhir</th><th>Status Dari</th><th>Aksi</th></tr>
+            </thead>
+            <tbody>${this.renderStaffHistoryRows(items)}</tbody>
           </table>
         </div>
       </div>`;
@@ -2163,7 +3552,35 @@ const Dashboard = {
   async refreshData() {
     const button = document.getElementById("refreshDataBtn");
     if (button) button.disabled = true;
-    this.setLoading("Mengambil data terbaru...");
+
+    if (this.session?.localFallback) {
+      this.renderCachedDashboard();
+      DataLoader.sourceMeta = {
+        ...DataLoader.getSourceMeta(),
+        source: "Data lokal/cache",
+        loadedAt: DataLoader.getSourceMeta().loadedAt || new Date().toISOString(),
+        error: "Mode lokal: Apps Script belum tersambung"
+      };
+      this.updateSourceStatus();
+      this.showToast(
+        "Mode Lokal",
+        "Data terakhir ditampilkan dari cache. Login ulang saat Apps Script sudah aktif untuk sync terbaru.",
+        "warning"
+      );
+      if (button) button.disabled = false;
+      return;
+    }
+
+    const renderedCache = this.renderCachedDashboard();
+    if (!renderedCache) {
+      this.setLoading("Mengambil data terbaru...");
+    } else {
+      DataLoader.sourceMeta = {
+        ...DataLoader.getSourceMeta(),
+        error: "Mengambil pembaruan"
+      };
+      this.updateSourceStatus();
+    }
 
     try {
       await DataLoader.refreshFromSource();
@@ -2172,7 +3589,19 @@ const Dashboard = {
       this.navigate(this.currentView);
     } catch (error) {
       console.error(error);
-      this.setLoading("Refresh data gagal. Periksa URL Apps Script atau login ulang.");
+      const fallbackRendered = renderedCache || this.renderCachedDashboard();
+      if (fallbackRendered) {
+        DataLoader.sourceMeta = {
+          ...DataLoader.getSourceMeta(),
+          error: "Data terbaru belum bisa dimuat"
+        };
+        this.updateSourceStatus();
+      } else {
+        this.setErrorState(
+          "Refresh data gagal",
+          error.message || "Periksa URL Apps Script atau login ulang."
+        );
+      }
     } finally {
       if (button) button.disabled = false;
     }
@@ -2249,6 +3678,164 @@ const Dashboard = {
 
   showTokenModal() {
     this.navigate("token");
+  },
+
+  renderConfigPage() {
+    const body = document.getElementById("contentBody");
+    if (this.session?.role !== "admin") {
+      body.innerHTML = this.renderEmptyState("shield", "Akses terbatas", "Halaman konfigurasi hanya tersedia untuk administrator.");
+      return;
+    }
+
+    const statuses = DataLoader.getProcessStatuses();
+    body.innerHTML = `
+      <section class="workspace-intro fade-in">
+        <div>
+          <p class="eyebrow">Konfigurasi</p>
+          <h2>Status Proses Tindak Lanjut</h2>
+        </div>
+        <div class="intro-badge">${this.icon("settings")} <span>Khusus Administrator</span></div>
+      </section>
+      <div class="config-page-grid slide-up">
+        <div class="table-card config-card">
+          <div class="table-header">
+            <div>
+              <p class="eyebrow">Tambah status proses</p>
+              <h3>Status Baru</h3>
+            </div>
+          </div>
+          <div class="config-card-body">
+            <div class="form-group">
+              <label for="processStatusInput">Nama Status Proses</label>
+              <input class="form-input" id="processStatusInput" type="text" placeholder="Contoh: Menunggu balasan WhatsApp" onkeydown="if(event.key==='Enter'){event.preventDefault();Dashboard.addProcessStatus()}">
+            </div>
+            <div class="config-help">
+              ${this.icon("note")}
+              <span>Status yang ditambahkan akan muncul pada tombol status staff dan filter Naskah Surat.</span>
+            </div>
+            <div class="row-actions">
+              <button class="btn btn-primary" onclick="Dashboard.addProcessStatus()">
+                ${this.icon("settings")}
+                <span>Simpan Status</span>
+              </button>
+            </div>
+            <div class="token-result" id="configResult"></div>
+          </div>
+        </div>
+        <div class="table-card config-card">
+          <div class="table-header">
+            <div>
+              <p class="eyebrow">Daftar status proses</p>
+              <h3>${this.escapeHtml(statuses.length)} Status Tersedia</h3>
+            </div>
+          </div>
+          <div class="config-status-list">
+            ${statuses.map((status) => this.renderConfigStatusItem(status)).join("")}
+          </div>
+        </div>
+        <div class="table-card config-card config-reset-card">
+          <div class="table-header">
+            <div>
+              <h3>Reset Data Percobaan Website</h3>
+            </div>
+          </div>
+          <div class="config-card-body">
+            <div class="config-help warning">
+              ${this.icon("rotateCcw")}
+              <span>Menghapus assign manual, perubahan status, catatan, dan pengembalian yang dibuat dari website. Data hasil sync SRIKANDI tetap dipertahankan.</span>
+            </div>
+            <div class="row-actions">
+              <button class="btn btn-danger" id="resetWorkflowBtn" onclick="Dashboard.resetWorkflowToSrikandi()">
+                ${this.icon("rotateCcw")}
+                <span>Kembalikan ke Data SRIKANDI</span>
+              </button>
+            </div>
+            <div class="token-result" id="configResetResult"></div>
+          </div>
+        </div>
+      </div>`;
+  },
+
+  renderConfigStatusItem(status) {
+    return `
+      <div class="config-status-item">
+        <span class="config-status-icon">${this.icon(status.icon || "settings")}</span>
+        <div>
+          <strong>${this.escapeHtml(status.label)}</strong>
+          <span>${status.locked ? "Status bawaan sistem" : "Status tambahan admin"}</span>
+        </div>
+        ${status.locked ? '<span class="badge badge-selesai">Bawaan</span>' : `
+          <button class="btn btn-sm btn-outline" onclick="Dashboard.removeProcessStatus('${this.escapeAttr(status.value)}')">
+            ${this.icon("x")}
+            <span>Hapus</span>
+          </button>`}
+      </div>`;
+  },
+
+  async addProcessStatus() {
+    const input = document.getElementById("processStatusInput");
+    const resultBox = document.getElementById("configResult");
+    const label = input ? input.value.trim() : "";
+    if (!label) {
+      if (resultBox) resultBox.innerHTML = `<div class="token-alert error">Nama status proses belum diisi.</div>`;
+      return;
+    }
+
+    try {
+      await DataLoader.addProcessStatus(label, this.session?.nama || "Administrator");
+      if (input) input.value = "";
+      this.showToast("Status Ditambahkan", `"${label}" sudah masuk ke konfigurasi proses.`, "success");
+      this.renderConfigPage();
+    } catch (error) {
+      if (resultBox) resultBox.innerHTML = `<div class="token-alert error">${this.escapeHtml(error.message || "Status proses gagal disimpan.")}</div>`;
+    }
+  },
+
+  async removeProcessStatus(value) {
+    try {
+      await DataLoader.removeProcessStatus(value);
+      this.showToast("Status Dihapus", `"${value}" dihapus dari konfigurasi proses.`, "success");
+      this.renderConfigPage();
+    } catch (error) {
+      this.showToast("Gagal Menghapus", error.message || "Status proses belum bisa dihapus.", "error");
+    }
+  },
+
+  async resetWorkflowToSrikandi() {
+    if (this.session?.role !== "admin") return;
+    const confirmed = window.confirm("Kembalikan tampilan ke data asli SRIKANDI dan hapus workflow percobaan dari website?");
+    if (!confirmed) return;
+
+    const button = document.getElementById("resetWorkflowBtn");
+    const resultBox = document.getElementById("configResetResult");
+    if (button) button.disabled = true;
+    if (resultBox) {
+      resultBox.innerHTML = `<div class="token-alert warning">Membersihkan workflow percobaan dan memuat ulang data SRIKANDI...</div>`;
+    }
+
+    try {
+      const result = await DataLoader.resetWorkflowToSrikandi(this.session?.nama || "Administrator");
+      const removedRows = result?.remote?.removedRows ?? 0;
+      this.currentView = "dashboard";
+      this.showToast(
+        "Data Percobaan Direset",
+        `${removedRows} catatan workflow dibersihkan. Tampilan kembali mengikuti data SRIKANDI.`,
+        "success"
+      );
+      this.renderLoadedDashboard();
+    } catch (error) {
+      const message = error.message || "Workflow percobaan belum bisa direset.";
+      if (resultBox) {
+        resultBox.innerHTML = `
+          <div class="token-alert error">
+            ${this.escapeHtml(message)}
+            ${message.includes("Action tidak dikenali") ? "<br>Deploy ulang Apps Script dengan file Code.gs terbaru, lalu coba lagi." : ""}
+          </div>`;
+      }
+      this.showToast("Reset Gagal", message, "error");
+    } finally {
+      if (button) button.disabled = false;
+    }
   },
 
   renderTokenPage() {
@@ -2375,6 +3962,7 @@ const Dashboard = {
   },
 
   async saveSrikandiToken() {
+    if (this.savingSrikandiToken) return;
     const input = document.getElementById("srikandiTokenInput");
     const button = document.getElementById("saveTokenBtn");
     const resultBox = document.getElementById("tokenResult");
@@ -2386,6 +3974,7 @@ const Dashboard = {
     }
 
     const oldHtml = button ? button.innerHTML : "";
+    this.savingSrikandiToken = true;
     if (button) {
       button.disabled = true;
       button.innerHTML = `${this.icon("refresh", "icon spin")}<span>Menyimpan...</span>`;
@@ -2401,12 +3990,11 @@ const Dashboard = {
             <span>${result.expiresAt ? `Berlaku sampai ${this.escapeHtml(this.formatDateTime(result.expiresAt))}.` : "Masa berlaku token tidak terbaca."}</span>
           </div>`;
       }
-      await DataLoader.refreshFromSource();
-      this.updateSourceStatus();
       if (this.currentView === "token") await this.loadTokenStatus();
     } catch (error) {
       if (resultBox) resultBox.innerHTML = `<div class="token-alert error">${this.escapeHtml(error.message || "Token gagal disimpan.")}</div>`;
     } finally {
+      this.savingSrikandiToken = false;
       if (button) {
         button.disabled = false;
         button.innerHTML = oldHtml;
@@ -2489,6 +4077,7 @@ const Dashboard = {
   },
 
   async syncSrikandi() {
+    if (this.syncInProgress) return;
     if (!this.canUseSrikandiSync()) {
       this.showSyncResult({
         status: "error",
@@ -2506,6 +4095,7 @@ const Dashboard = {
 
     const button = document.getElementById("syncSrikandiBtn");
     const oldHtml = button ? button.innerHTML : "";
+    this.syncInProgress = true;
     if (button) {
       button.disabled = true;
       button.innerHTML = `${this.icon("refresh", "icon spin")}<span>Menyinkronkan...</span>`;
@@ -2517,10 +4107,23 @@ const Dashboard = {
       this.setSyncProgress(100, "Sinkronisasi selesai. Memuat ulang dashboard...");
       this.showSyncResult(result);
 
-      await DataLoader.refreshFromSource();
-      this.updateSourceStatus();
-      this.renderSidebar();
-      this.navigate(this.currentView);
+      if (!result.skipped && result.status !== "error") {
+        try {
+          await DataLoader.refreshFromSource();
+          this.updateSourceStatus();
+          this.renderSidebar();
+          this.navigate(this.currentView, { preserveFilters: true });
+        } catch (refreshError) {
+          if (this.isAuthError(refreshError)) {
+            this.clearSession();
+            window.location.href = "index.html";
+            return;
+          }
+          DataLoader.sourceMeta = { ...DataLoader.getSourceMeta(), error: "Pembaruan tampilan belum berhasil. Muat ulang data untuk melihat hasil Sync terbaru." };
+          this.updateSourceStatus();
+          this.showToast("Hasil Sync Tersimpan", "Dashboard belum berhasil memuat ulang data. Gunakan tombol muat ulang data.", "warning");
+        }
+      }
     } catch (error) {
       this.showSyncResult({
         status: "error",
@@ -2534,6 +4137,7 @@ const Dashboard = {
         }]
       });
     } finally {
+      this.syncInProgress = false;
       if (button) {
         button.disabled = false;
         button.innerHTML = oldHtml;
@@ -2557,3 +4161,18 @@ const Dashboard = {
     window.location.href = "index.html";
   }
 };
+
+document.addEventListener("DOMContentLoaded", () => {
+  const headerDate = document.getElementById("headerDate");
+  if (headerDate) {
+    headerDate.textContent = new Date().toLocaleDateString("id-ID", {
+      weekday: "long",
+      year: "numeric",
+      month: "long",
+      day: "numeric"
+    });
+  }
+
+  Icons.mount();
+  Dashboard.init();
+});

@@ -1,4 +1,4 @@
-# SIMAS Google Apps Script Backend
+# TEMAN SRIKANDI — Google Apps Script Backend
 
 Backend ini dipakai agar spreadsheet tetap private, tetapi website tetap bisa membaca dan menyimpan workflow melalui Apps Script.
 
@@ -19,7 +19,7 @@ Setelah mengganti isi `Code.gs`, wajib deploy ulang Apps Script sebagai versi ba
 2. Pilih `Extensions > Apps Script`.
 3. Hapus isi file default, lalu paste isi `Code.gs`.
 4. Buka Project Settings, aktifkan `Show "appsscript.json" manifest file in editor`.
-5. Buka `appsscript.json`, lalu samakan isinya dengan file `google_apps_script/appsscript.json`.
+5. Buka `appsscript.json`, lalu samakan isinya dengan file `apps-script/appsscript.json`.
 6. Klik `Save`.
 7. Klik `Deploy > New deployment`.
 8. Pilih tipe `Web app`.
@@ -163,3 +163,27 @@ Jika hasil sync `0`:
 ## Cek Debug Jika Data Kosong
 
 Debug sekarang dikunci untuk admin. Jika perlu cek teknis, panggil action `debug` dari browser yang sudah memiliki session admin, atau gunakan log eksekusi di Apps Script.
+
+## Jika muncul "Alamat tidak tersedia"
+
+Pesan ini berarti `UrlFetchApp.fetch()` gagal sebelum menerima respons HTTP. Kolom HTTP akan kosong. Periksa koneksi dari lingkungan Apps Script terlebih dahulu; log tersebut belum membuktikan bahwa token ditolak atau nilai `jenis` salah.
+
+1. Buka editor Apps Script yang terhubung dengan aplikasi ini.
+2. Salin versi terbaru `apps-script/Code.gs` ke file `Code.gs` pada proyek tersebut, lalu simpan.
+3. Pilih fungsi `cekAksesSrikandi` pada daftar fungsi dan klik **Run**. Setujui izin request eksternal jika diminta.
+4. Buka **Execution log**. Fungsi ini menguji Google dan dua alamat API SRIKANDI menggunakan GET tanpa token. Fungsi tidak membaca atau menulis Spreadsheet, tidak mencatat body respons, dan tidak memakai cooldown Sync.
+
+| Hasil | Tindakan |
+|---|---|
+| Google HTTP 200 dan kedua API HTTP 401 | Koneksi tersedia. HTTP 401 wajar karena tes tanpa token. Lanjutkan pemeriksaan token dan payload melalui Sync. |
+| Google HTTP 200 dan API gagal tanpa HTTP | Periksa DNS, TLS, ketersediaan API, atau pembatasan jaringan Google bersama pengelola SRIKANDI. Akses dari browser/komputer lokal tidak menjamin akses dari Apps Script. |
+| API memberikan HTTP lain, misalnya 403, 404, atau 5xx | Respons HTTP sudah diterima. Periksa akses, URL, dan status layanan berdasarkan kode tersebut. |
+| Error izin request eksternal | Jalankan `authorizeExternalRequest` dari editor dan setujui izinnya. Pastikan manifest memuat scope `script.external_request`. |
+
+Setelah memperbarui kode, pilih **Deploy > Manage deployments > Edit > New version > Deploy** agar website menggunakan kode terbaru pada URL Web App yang sama. Tes dari editor dapat dijalankan sebelum langkah deployment ini.
+
+Request list yang gagal karena koneksi dicoba ulang satu kali dengan method dan payload yang sama setelah jeda satu detik. HTTP 401/403 tidak memicu retry koneksi. Jika koneksi tetap gagal, retry tidak mengatasi pembatasan akses permanen; hasil tes perlu diperiksa oleh pengelola API/jaringan.
+
+Ringkasan Sync sekarang menyertakan `errorType` dan method meskipun belum ada respons HTTP. Saran mengubah `log_koordinasi_jenis` hanya ditampilkan ketika pesan API memang menyatakan jenis tidak valid. Token mentah juga dihapus dari objek `tokenAgent` yang dikembalikan ke browser.
+
+Uji regresi lokal untuk alur ini: `npm run test:srikandi`. Tes memakai respons palsu dan tidak menghubungi API atau mengubah Spreadsheet.

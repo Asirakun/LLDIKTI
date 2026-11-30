@@ -5,13 +5,21 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="description" content="Dashboard Tools E-Monitoring Administrasi Persuratan SRIKANDI">
   <title>Dashboard - TEMAN SRIKANDI</title>
-  <link rel="stylesheet" href="css/style.css">
+  <link rel="preload" href="assets/fonts/plus-jakarta-sans-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="css/style.css?v=20261130-performance">
 </head>
 <body>
   <div class="app-layout">
     <aside class="sidebar" id="sidebar">
       <div class="sidebar-header">
-        <div class="sidebar-logo" data-icon="school" data-icon-class="sidebar-logo-icon"></div>
+        <div class="sidebar-brand-logos" aria-label="Logo SRIKANDI dan LLDIKTI">
+          <span class="sidebar-logo-badge sidebar-logo-srikandi">
+            <img src="assets/LogoSRIKANDI.webp" alt="Logo SRIKANDI" decoding="async" onerror="this.onerror=null;this.src='assets/LogoSRIKANDI.png'">
+          </span>
+          <span class="sidebar-logo-badge sidebar-logo-lldikti">
+            <img src="assets/LogoLLDIKTI1.webp" alt="Logo LLDIKTI Wilayah I" decoding="async" onerror="this.onerror=null;this.src='assets/LogoLLDIKTI1.png'">
+          </span>
+        </div>
         <div class="sidebar-title">
           <h2>TEMAN SRIKANDI</h2>
           <p>Tools E-Monitoring Administrasi Persuratan SRIKANDI</p>
@@ -34,7 +42,7 @@
           <span data-icon="menu"></span>
         </button>
         <div class="header-title">
-          <p class="eyebrow">Pusat layanan pendidikan tinggi</p>
+          <p class="eyebrow">Lembaga Layanan Pendidikan Tinggi Wilayah 1</p>
           <h1 id="pageTitle">Dashboard</h1>
           <div class="header-subtitle" id="headerDate"></div>
         </div>
@@ -67,9 +75,10 @@
 
       <footer class="app-footer">
         <div>
-        <strong>TEMAN SRIKANDI</strong>
+          <strong>TEMAN SRIKANDI</strong>
           <span>Tools E-Monitoring Administrasi Persuratan SRIKANDI.</span>
         </div>
+        <div class="app-footer-copy">Copyright 2026</div>
         <div class="app-footer-meta">
           <span data-icon="spreadsheet"></span>
           <span>Google Apps Script + Spreadsheet</span>
@@ -93,24 +102,12 @@
 
   <div class="toast-container" id="toastContainer" aria-live="polite" aria-atomic="true"></div>
 
-  <script src="js/apps-script-config.js"></script>
-  <script src="js/apps-script-client.js"></script>
-  <script src="js/spreadsheet-config.js"></script>
-  <script src="js/icons.js"></script>
-  <script src="js/data-loader.js"></script>
-  <script src="js/charts.js"></script>
-  <script src="js/dashboard.js"></script>
-  <script>
-    document.getElementById("headerDate").textContent = new Date().toLocaleDateString("id-ID", {
-      weekday: "long",
-      year: "numeric",
-      month: "long",
-      day: "numeric"
-    });
-    document.addEventListener("DOMContentLoaded", () => {
-      Icons.mount();
-      Dashboard.init();
-    });
-  </script>
+  <script src="js/apps-script-config.js?v=20261130-performance"></script>
+  <script src="js/apps-script-client.js?v=20261130-performance"></script>
+  <script src="js/spreadsheet-config.js?v=20260810-lintas-status"></script>
+  <script src="js/icons.js?v=20260810-lintas-status"></script>
+  <script src="js/data-loader.js?v=20261130-performance"></script>
+  <script src="js/charts.js?v=20260810-lintas-status"></script>
+  <script src="js/dashboard.js?v=20261130-performance"></script>
 </body>
 </html>

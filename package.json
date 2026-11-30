@@ -1,5 +1,17 @@
 {
+  "name": "teman-srikandi",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Dashboard monitoring administrasi persuratan SRIKANDI untuk LLDIKTI Wilayah I.",
   "scripts": {
+    "start": "node scripts/local-server.cjs",
+    "check": "node scripts/check-syntax.mjs && node --check scripts/build-netlify.mjs",
+    "test:srikandi": "node --test scripts/test-srikandi-connection.mjs",
+    "test": "node --test scripts/test-app.mjs scripts/test-srikandi-connection.mjs",
+    "qa:browser": "node scripts/qa-browser.cjs",
     "build": "node scripts/build-netlify.mjs"
+  },
+  "engines": {
+    "node": ">=18"
   }
 }

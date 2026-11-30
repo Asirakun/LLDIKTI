@@ -1,5 +1,5 @@
 """
-Convert Srikandii.xlsx to data.json for the LLDIKTI Monitoring Website.
+Convert data/source/Srikandii.xlsx to data/data.json for the LLDIKTI Monitoring Website.
 Reads all relevant sheets and produces a structured JSON file.
 """
 
@@ -103,7 +103,7 @@ def resolve_workbook_source(source):
 
     return temp_path, temp_path
 
-def main(source='Srikandii.xlsx', output='data.json'):
+def main(source='data/source/Srikandii.xlsx', output='data/data.json'):
     source_path, temp_path = resolve_workbook_source(source)
     wb = openpyxl.load_workbook(source_path)
     
@@ -282,7 +282,9 @@ def main(source='Srikandii.xlsx', output='data.json'):
         }
     }
     
-    with open(output, 'w', encoding='utf-8') as f:
+    output_path = Path(output)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with output_path.open('w', encoding='utf-8') as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
 
     if temp_path and temp_path.exists():
@@ -296,8 +298,8 @@ def main(source='Srikandii.xlsx', output='data.json'):
     print(f"   Output: {output}")
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Convert Srikandi XLSX or Google Spreadsheet export to data.json.")
-    parser.add_argument("--source", default="Srikandii.xlsx", help="Local .xlsx path or Google Spreadsheet URL")
-    parser.add_argument("--output", default="data.json", help="Output JSON path")
+    parser = argparse.ArgumentParser(description="Convert Srikandi XLSX or Google Spreadsheet export to data/data.json.")
+    parser.add_argument("--source", default="data/source/Srikandii.xlsx", help="Local .xlsx path or Google Spreadsheet URL")
+    parser.add_argument("--output", default="data/data.json", help="Output JSON path")
     args = parser.parse_args()
     main(source=args.source, output=args.output)

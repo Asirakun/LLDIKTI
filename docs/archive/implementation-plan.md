@@ -1,3 +1,7 @@
+# Arsip Rencana Awal — SIMAS LLDIKTI
+
+> Dokumen ini dipertahankan sebagai catatan pengembangan awal. Nama aplikasi saat ini adalah **TEMAN SRIKANDI**. Dokumentasi aktif dan panduan serah-terima tersedia pada `README.md` dan folder `docs/`.
+
 # SIMAS LLDIKTI - Desain dan Data Spreadsheet Private
 
 Website SIMAS sekarang diarahkan menjadi dashboard kerja pendidikan tinggi dengan sumber data utama dari Google Spreadsheet private milik LLDIKTI melalui Google Apps Script.
@@ -8,10 +12,10 @@ Website SIMAS sekarang diarahkan menjadi dashboard kerja pendidikan tinggi denga
 - Dashboard memakai tema kerja modern: sidebar gelap, aksen lime, kartu statistik, tabel surat, filter, modal detail, grafik, dan tombol aksi.
 - Ikon emoji lama diganti menjadi ikon SVG lokal melalui `js/icons.js`.
 - Assign surat hanya tersedia untuk surat yang belum memiliki staff.
-- Data surat dibaca dari spreadsheet private lewat `google_apps_script/Code.gs`.
+- Data surat dibaca dari spreadsheet private lewat `apps-script/Code.gs`.
 - Perubahan workflow dari website seperti assign, status, catatan, dan pengembalian surat disimpan ke tab `_simas_workflow` di spreadsheet.
 - Import data SRIKANDI disiapkan melalui 1 token utama dan 3 endpoint API yang dijalankan dari Google Apps Script.
-- Selama Apps Script belum diaktifkan, website tetap bisa berjalan memakai fallback `data.json`.
+- Selama Apps Script belum diaktifkan, website tetap bisa berjalan memakai fallback `data/data.json`.
 
 ## File Penting
 
@@ -23,12 +27,12 @@ Website SIMAS sekarang diarahkan menjadi dashboard kerja pendidikan tinggi denga
 - `js/apps-script-config.js`: tempat mengaktifkan URL Web App Apps Script.
 - `js/apps-script-client.js`: koneksi frontend ke Apps Script.
 - `js/spreadsheet-config.js`: fallback spreadsheet publik untuk development, saat ini dimatikan.
-- `js/data-loader.js`: loader data, parser sheet, workflow, assign, status, catatan, dan fallback `data.json`.
+- `js/data-loader.js`: loader data, parser sheet, workflow, assign, status, catatan, dan fallback `data/data.json`.
 - `js/dashboard.js`: render dashboard, tabel, modal, workflow, refresh, dan navigasi.
 - `js/charts.js`: grafik canvas.
-- `google_apps_script/Code.gs`: backend Apps Script untuk membaca spreadsheet private dan menyimpan workflow.
-- `google_apps_script/README.md`: panduan deploy Apps Script.
-- `convert_data.py`: converter Excel atau spreadsheet publik ke `data.json` untuk fallback/offline.
+- `apps-script/Code.gs`: backend Apps Script untuk membaca spreadsheet private dan menyimpan workflow.
+- `apps-script/README.md`: panduan deploy Apps Script.
+- `scripts/convert_data.py`: converter Excel atau spreadsheet publik ke `data/data.json` untuk fallback/offline.
 
 ## Alur Data Aktif
 
@@ -62,7 +66,7 @@ Token/API SRIKANDI tidak ditaruh di file frontend agar tidak terlihat dari brows
 
 1. Buka spreadsheet LLDIKTI yang sudah mengundang akun Google kamu.
 2. Pilih `Extensions > Apps Script`.
-3. Paste isi file `google_apps_script/Code.gs`.
+3. Paste isi file `apps-script/Code.gs`.
 4. Klik `Save`.
 5. Pilih `Deploy > New deployment`.
 6. Pilih tipe `Web app`.

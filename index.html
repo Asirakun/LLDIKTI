@@ -5,12 +5,22 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="description" content="Tools E-Monitoring Administrasi Persuratan SRIKANDI">
   <title>Masuk - TEMAN SRIKANDI</title>
-  <link rel="stylesheet" href="css/style.css">
+  <link rel="preload" href="assets/fonts/plus-jakarta-sans-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="assets/lldikti-building.webp" as="image">
+  <link rel="stylesheet" href="css/style.css?v=20261130-performance">
 </head>
 <body class="login-page">
   <div class="login-shell">
     <section class="login-brand-panel" aria-label="TEMAN SRIKANDI">
       <div class="login-hero-copy">
+        <div class="login-logo-strip hero-logo-strip" aria-label="Logo SRIKANDI dan LLDIKTI">
+          <span class="brand-logo-badge brand-logo-badge-srikandi">
+            <img src="assets/LogoSRIKANDI.webp" alt="Logo SRIKANDI" decoding="async" onerror="this.onerror=null;this.src='assets/LogoSRIKANDI.png'">
+          </span>
+          <span class="brand-logo-badge brand-logo-badge-lldikti">
+            <img src="assets/LogoLLDIKTI1.webp" alt="Logo LLDIKTI Wilayah I" decoding="async" onerror="this.onerror=null;this.src='assets/LogoLLDIKTI1.png'">
+          </span>
+        </div>
         <p class="hero-tag">#RuangSuratAkademik</p>
         <h1>Kelola surat pendidikan tinggi dengan lebih tertib.</h1>
         <p>Monitoring disposisi, koordinasi, dan tindak lanjut LLDIKTI Wilayah I dalam satu ruang kerja yang ringkas.</p>
@@ -20,7 +30,6 @@
 
     <main class="login-card login-panel slide-up">
       <div class="login-heading">
-        <div class="logo-icon" data-icon="school" data-icon-class="logo-svg"></div>
         <div>
           <p>Selamat datang kembali</p>
           <h2>Masuk ke TEMAN SRIKANDI</h2>
@@ -80,182 +89,11 @@
     </main>
   </div>
 
-  <script src="js/apps-script-config.js"></script>
-  <script src="js/apps-script-client.js"></script>
-  <script src="js/spreadsheet-config.js"></script>
-  <script src="js/icons.js"></script>
-  <script src="js/data-loader.js"></script>
-  <script>
-    let currentRole = "admin";
-    let staffList = [];
-
-    async function init() {
-      Icons.mount();
-
-      const session = readSession();
-      if (session && isSessionUsable(session)) {
-        window.location.href = "dashboard.html";
-        return;
-      }
-      localStorage.removeItem("simas_session");
-
-      const loginBtn = document.getElementById("loginBtn");
-      loginBtn.disabled = true;
-
-      try {
-        if (typeof AppScriptClient !== "undefined" && AppScriptClient.isEnabled()) {
-          staffList = DataLoader.defaultStaff();
-          populateStaffSelect();
-          loginBtn.disabled = false;
-          AppScriptClient.getLoginOptions()
-            .then((options) => {
-              staffList = options.staff || staffList;
-              populateStaffSelect();
-            })
-            .catch((error) => {
-              console.warn("Login options belum bisa dimuat:", error);
-            });
-          return;
-        } else {
-          await DataLoader.loadData();
-          staffList = DataLoader.getData().staff || [];
-        }
-
-        populateStaffSelect();
-      } catch (error) {
-        showError("Data belum bisa dimuat. Pastikan Apps Script sudah dideploy dan URL Web App sudah benar.");
-      } finally {
-        loginBtn.disabled = false;
-      }
-    }
-
-    function populateStaffSelect() {
-      const select = document.getElementById("staffSelect");
-      if (!select) return;
-
-      select.innerHTML = '<option value="">Pilih nama staff</option>';
-      staffList.forEach((staff) => {
-        const opt = document.createElement("option");
-        opt.value = staff.id;
-        opt.textContent = `${staff.nama} - ${staff.jabatan}`;
-        select.appendChild(opt);
-      });
-    }
-
-    function switchRole(role) {
-      currentRole = role;
-      document.querySelectorAll(".role-tab").forEach((tab) => tab.classList.remove("active"));
-      document.querySelector(`[data-role="${role}"]`).classList.add("active");
-      document.getElementById("staffSelectGroup").style.display = role === "staff" ? "block" : "none";
-      document.getElementById("usernameGroup").style.display = role === "admin" ? "block" : "none";
-      document.getElementById("loginError").style.display = "none";
-    }
-
-    async function handleLogin(event) {
-      event.preventDefault();
-      const password = document.getElementById("password").value;
-
-      if (typeof AppScriptClient !== "undefined" && AppScriptClient.isEnabled()) {
-        await handleServerLogin(password);
-        return;
-      }
-
-      const data = DataLoader.getData();
-
-      if (currentRole === "admin") {
-        const username = document.getElementById("username").value.trim();
-        if (username === data.admin.id && password === data.admin.password) {
-          localStorage.setItem("simas_session", JSON.stringify({
-            role: "admin",
-            id: "admin",
-            nama: data.admin.nama,
-            loginTime: new Date().toISOString()
-          }));
-          window.location.href = "dashboard.html";
-          return;
-        }
-        showError("Username atau password salah.");
-        return;
-      }
-
-      const staffId = document.getElementById("staffSelect").value;
-      if (!staffId) {
-        showError("Pilih nama staff terlebih dahulu.");
-        return;
-      }
-
-      const staff = staffList.find((item) => item.id === staffId);
-      if (staff && password === staff.password) {
-        localStorage.setItem("simas_session", JSON.stringify({
-          role: "staff",
-          id: staff.id,
-          nama: staff.nama,
-          jabatan: staff.jabatan,
-          loginTime: new Date().toISOString()
-        }));
-        window.location.href = "dashboard.html";
-        return;
-      }
-
-      showError("Password staff salah.");
-    }
-
-    async function handleServerLogin(password) {
-      const loginBtn = document.getElementById("loginBtn");
-      loginBtn.disabled = true;
-
-      try {
-        const credentials = currentRole === "admin"
-          ? {
-              role: "admin",
-              username: document.getElementById("username").value.trim(),
-              password
-            }
-          : {
-              role: "staff",
-              staffId: document.getElementById("staffSelect").value,
-              password
-            };
-
-        if (currentRole === "staff" && !credentials.staffId) {
-          showError("Pilih nama staff terlebih dahulu.");
-          return;
-        }
-
-        const session = await AppScriptClient.login(credentials);
-        localStorage.setItem("simas_session", JSON.stringify(session));
-        window.location.href = "dashboard.html";
-      } catch (error) {
-        showError(error.message || "Login gagal. Periksa akun dan password.");
-      } finally {
-        loginBtn.disabled = false;
-      }
-    }
-
-    function readSession() {
-      try {
-        return JSON.parse(localStorage.getItem("simas_session") || "null");
-      } catch (error) {
-        return null;
-      }
-    }
-
-    function isSessionUsable(session) {
-      if (!session) return false;
-      if (typeof AppScriptClient !== "undefined" && AppScriptClient.isEnabled()) {
-        if (!session.sessionToken) return false;
-        if (session.expiresAt && new Date(session.expiresAt).getTime() <= Date.now()) return false;
-      }
-      return true;
-    }
-
-    function showError(message) {
-      const errorEl = document.getElementById("loginError");
-      errorEl.textContent = message;
-      errorEl.style.display = "block";
-    }
-
-    document.addEventListener("DOMContentLoaded", init);
-  </script>
+  <script src="js/apps-script-config.js?v=20261130-performance"></script>
+  <script src="js/apps-script-client.js?v=20261130-performance"></script>
+  <script src="js/spreadsheet-config.js?v=20260810-lintas-status"></script>
+  <script src="js/icons.js?v=20260810-lintas-status"></script>
+  <script src="js/data-loader.js?v=20261130-performance"></script>
+  <script src="js/login.js?v=20261130-performance"></script>
 </body>
 </html>

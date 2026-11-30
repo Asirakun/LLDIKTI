@@ -1,17 +1,38 @@
-# Local runtime logs
-*.log
-local-server*.log
-
-# Local editor/assistant state
-.vscode/
-.agents/
-.git_invalid_backup_*/
-
-# Dependencies and temporary files
+# Dependencies and package-manager output
 node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# Generated deployment output
+dist/
+
+# Local configuration and secrets
 .env
 .env.*
-*.tmp
+!.env.example
+*.local.json
 
-# Raw import workbook; website uses Spreadsheet/Apps Script and data.json fallback.
-Srikandii.xlsx
+# Local source-data exports
+Srikandii*.xlsx
+*.download.xlsx
+/data/data.json
+
+# Python cache
+__pycache__/
+*.py[cod]
+
+# Editor and operating-system files
+.vscode/
+.idea/
+.agents/
+.git_invalid_backup_*/
+.DS_Store
+Thumbs.db
+
+# Temporary files
+*.tmp
+*.bak
+*.log
+local-server*.log
+/artifacts/qa/

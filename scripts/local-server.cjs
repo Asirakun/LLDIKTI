@@ -15,15 +15,25 @@ const mimeTypes = {
   ".jpeg": "image/jpeg",
   ".png": "image/png",
   ".svg": "image/svg+xml",
+  ".webp": "image/webp",
+  ".woff2": "font/woff2",
   ".ico": "image/x-icon"
 };
 
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, `http://${host}:${port}`);
-  const requestPath = decodeURIComponent(url.pathname === "/" ? "/index.html" : url.pathname);
+  let requestPath;
+  try {
+    requestPath = decodeURIComponent(url.pathname === "/" ? "/index.html" : url.pathname);
+  } catch (error) {
+    res.writeHead(400, { "Content-Type": "text/plain; charset=utf-8" });
+    res.end("Invalid path");
+    return;
+  }
   const filePath = path.normalize(path.join(root, requestPath));
 
-  if (!filePath.startsWith(root)) {
+  const relativePath = path.relative(root, filePath);
+  if (relativePath.startsWith("..") || path.isAbsolute(relativePath)) {
     res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });
     res.end("Forbidden");
     return;
@@ -45,5 +55,5 @@ const server = http.createServer((req, res) => {
 });
 
 server.listen(port, host, () => {
-  console.log(`SIMAS local server running at http://${host}:${port}/index.html`);
+  console.log(`TEMAN SRIKANDI local server running at http://${host}:${port}/index.html`);
 });

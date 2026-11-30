@@ -1,0 +1,29 @@
+{
+  "suratMasuk": [],
+  "logKoordinasi": [],
+  "koordinasiMasuk": [],
+  "staff": [
+    {
+      "id": "demo-staff",
+      "nama": "Staf Demo",
+      "jabatan": "Staf",
+      "password": "change-me"
+    }
+  ],
+  "admin": {
+    "id": "admin",
+    "nama": "Administrator Demo",
+    "password": "change-me"
+  },
+  "config": {
+    "processStatuses": []
+  },
+  "meta": {
+    "generatedAt": "",
+    "source": "example",
+    "totalSuratMasuk": 0,
+    "totalLogKoordinasi": 0,
+    "totalKoordinasiMasuk": 0,
+    "totalStaff": 1
+  }
+}

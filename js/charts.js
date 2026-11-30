@@ -39,6 +39,11 @@ const Charts = {
       .replace(/'/g, '&#039;');
   },
 
+  labelLines(label) {
+    if (Array.isArray(label)) return label.map((line) => String(line ?? ''));
+    return String(label ?? '').split('\n');
+  },
+
   // Draw a bar chart
   drawBarChart(canvasId, labels, datasets, options = {}) {
     this.readTheme();
@@ -53,14 +58,29 @@ const Charts = {
     ctx.scale(dpr, dpr);
     const w = rect.width;
     const h = options.height || 250;
-    const padding = { top: 20, right: 20, bottom: 40, left: 45 };
+    const maxLabelLines = Math.max(1, ...labels.map((label) => this.labelLines(label).length));
+    const padding = {
+      top: options.showValues ? 42 : 24,
+      right: 20,
+      bottom: Math.max(42, 24 + (maxLabelLines * 14)),
+      left: 45
+    };
     const chartW = w - padding.left - padding.right;
     const chartH = h - padding.top - padding.bottom;
+
+    if (!labels.length || !datasets.length) {
+      ctx.fillStyle = this.colors.text;
+      ctx.font = '700 12px "Plus Jakarta Sans"';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('Tidak ada data', w / 2, h / 2);
+      return;
+    }
 
     // Find max value
     let maxVal = 0;
     datasets.forEach(ds => ds.data.forEach(v => { if (v > maxVal) maxVal = v; }));
-    maxVal = Math.ceil(maxVal * 1.15);
+    maxVal = Math.ceil(maxVal * (options.showValues ? 1.24 : 1.15));
     if (maxVal === 0) maxVal = 10;
 
     // Draw grid lines
@@ -101,14 +121,29 @@ const Charts = {
         ctx.beginPath();
         ctx.roundRect(x, y, barWidth - 2, barH, [3, 3, 0, 0]);
         ctx.fill();
+
+        if (options.showValues && (ds.data[i] > 0 || options.showZeroValues)) {
+          ctx.fillStyle = ds.data[i] > 0 ? (ds.color || this.colors.heading) : this.colors.muted;
+          ctx.font = '800 10px "Plus Jakarta Sans"';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'bottom';
+          const valueLabel = options.valueFormatter ? options.valueFormatter(ds.data[i], ds, i) : ds.data[i].toString();
+          const labelY = ds.data[i] > 0 ? Math.max(padding.top + 10, y - 5) : padding.top + chartH - 4;
+          ctx.fillText(valueLabel, x + ((barWidth - 2) / 2), labelY);
+        }
       });
 
       // X-axis label
       ctx.fillStyle = this.colors.text;
-      ctx.font = '10px "Plus Jakarta Sans"';
+      ctx.font = '700 10px "Plus Jakarta Sans"';
       ctx.textAlign = 'center';
-      const shortLabel = label.length > 6 ? label.substring(5) : label; // Show MM part of YYYY-MM
-      ctx.fillText(shortLabel, padding.left + groupWidth * i + groupWidth / 2, h - padding.bottom + 18);
+      ctx.textBaseline = 'top';
+      const lines = this.labelLines(label);
+      const centerX = padding.left + groupWidth * i + groupWidth / 2;
+      const firstLineY = h - padding.bottom + 15;
+      lines.forEach((line, lineIndex) => {
+        ctx.fillText(line, centerX, firstLineY + (lineIndex * 13));
+      });
     });
 
     // Legend

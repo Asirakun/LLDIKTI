@@ -1,11 +1,17 @@
+/**
+ * TEMAN SRIKANDI - Google Apps Script backend.
+ *
+ * Handles authentication, authorization, Spreadsheet access, workflow,
+ * application configuration, and synchronization with the SRIKANDI API.
+ */
 const SIMAS_CONFIG = {
   spreadsheetId: '1xgQksysRivJGktnttXTyXoZ8IJiEwLmvWTkNRO1Zvx0',
   sheets: {
-    suratMasuk: ['Surat Masuk', 'DISPOSISI MASUK', 'Disposisi Masuk', 'Disposisi', 'Sheet1'],
-    logKoordinasi: ['Log Koordinasi', 'LOG KOORDINASI', 'LOG STAFF (OUT)', 'Log Staff (Out)', 'Log Staff Out'],
+    suratMasuk: ['DISPOSISI MASUK', 'Surat Masuk', 'Disposisi Masuk', 'Disposisi', 'Sheet1'],
+    logKoordinasi: ['LOG STAFF (OUT)', 'Log Koordinasi', 'LOG KOORDINASI', 'Log Staff (Out)', 'Log Staff Out'],
     koordinasiMasuk: [
-      'Koordinasi Masuk',
       'KOORDINASI MASUK',
+      'Koordinasi Masuk',
       'Koordinasi Lintas Kerja',
       'KOORDINASI LINTAS KERJA',
       'Koordinasi Lintas Bagian',
@@ -15,6 +21,7 @@ const SIMAS_CONFIG = {
     staff: ['Staff', 'STAFF', 'Pegawai', 'Daftar Staff']
   },
   workflowSheet: '_simas_workflow',
+  appConfigSheet: '_teman_srikandi_config',
   auth: {
     sessionHours: 8,
     sessionPrefix: 'simas_session_',
@@ -34,9 +41,9 @@ const SIMAS_CONFIG = {
         payloadKey: 'disposisi_payload',
         contentTypeKey: 'disposisi_content_type',
         defaultMethod: 'POST',
-        defaultPayload: 'draw=1&start=0&length=500&search[value]=&search[regex]=false',
+        defaultPayload: 'cursor=null&rows=2000&sortField=&sortOrder=null&search=&tindak_lanjut_jenis=DISPOSISI&disposisi_jenis=MASUK&filters%5Btanggal_disposisi%5D%5Bvalue%5D=&filters%5Btanggal_naskah%5D%5Bvalue%5D=&filters%5Buraian%5D%5Bvalue%5D=&filters%5Binstruksi%5D%5Bvalue%5D=&filters%5Bcatatan%5D%5Bvalue%5D=&filters%5Bstatus_baca%5D%5Bvalue%5D=&filters%5Bstatus_tindak_lanjut%5D%5Bvalue%5D=&filters%5Bstatus_berkas%5D%5Bvalue%5D=',
         defaultContentType: 'application/x-www-form-urlencoded',
-        payloadProfile: 'naskah'
+        payloadProfile: 'disposisi_masuk'
       },
       {
         key: 'koordinasi',
@@ -69,6 +76,9 @@ const SIMAS_CONFIG = {
   }
 };
 
+// Apps Script initializes globals per execution; reuse one Spreadsheet handle.
+let simasSpreadsheetInstance_ = null;
+
 function doGet(e) {
   e = e || { parameter: {} };
   const params = e.parameter || {};
@@ -94,6 +104,9 @@ function routeRequest(action, payload) {
     if (action === 'srikandiStatus') return ok_(requireAdmin_(session) && getSrikandiStatus_());
     if (action === 'saveSrikandiToken') return ok_(requireAdmin_(session) && saveSrikandiToken_(withActor_(payload, session)));
     if (action === 'syncSrikandi') return ok_(requireAdmin_(session) && syncSrikandi_(withActor_(payload, session)));
+    if (action === 'addProcessStatus') return ok_(requireAdmin_(session) && addProcessStatus_(withActor_(payload, session)));
+    if (action === 'removeProcessStatus') return ok_(requireAdmin_(session) && removeProcessStatus_(withActor_(payload, session)));
+    if (action === 'resetWorkflow') return ok_(requireAdmin_(session) && resetWorkflow_(withActor_(payload, session)));
     if (action === 'assign') return ok_(requireAdmin_(session) && appendWorkflow_('assign', withActor_(payload, session)));
     if (action === 'status') return ok_(appendWorkflow_('status', withActor_(payload, session)));
     if (action === 'catatan') return ok_(appendWorkflow_('catatan', withActor_(payload, session)));
@@ -225,6 +238,49 @@ function authorizeExternalRequest() {
 
 function authorizeExternalRequest_() {
   authorizeExternalRequest();
+}
+
+/** Run from the Apps Script editor. No token or Spreadsheet access is needed. */
+function cekAksesSrikandi() {
+  const targets = [
+    { key: 'google', url: 'https://www.googleapis.com/discovery/v1/apis' },
+    { key: 'disposisi', url: 'https://api.arsip.go.id/naskah-masuk/api/naskah-dinas/disposisi/list' },
+    { key: 'log_koordinasi', url: 'https://api.arsip.go.id/naskah-masuk/api/naskah-dinas/log-disposisi' }
+  ];
+  const results = targets.map(function(target) {
+    try {
+      const response = UrlFetchApp.fetch(target.url, {
+        method: 'get',
+        muteHttpExceptions: true,
+        followRedirects: false,
+        headers: { Accept: 'application/json' }
+      });
+      const code = response.getResponseCode();
+      return {
+        key: target.key,
+        url: target.url,
+        httpCode: code,
+        receivedHttpResponse: true,
+        message: code === 401 && target.key !== 'google'
+          ? 'Koneksi tersedia. HTTP 401 wajar karena tes tidak mengirim token.'
+          : 'Respons HTTP diterima. Status ini belum membuktikan token atau payload sync valid.'
+      };
+    } catch (err) {
+      const failure = srikandiRequestError_(err, 'get', target.url);
+      return {
+        key: target.key,
+        url: target.url,
+        httpCode: '',
+        receivedHttpResponse: false,
+        errorType: failure.errorType,
+        message: failure.message
+      };
+    }
+  });
+
+  const report = { checkedAt: new Date().toISOString(), results: results };
+  Logger.log(JSON.stringify(report, null, 2));
+  return report;
 }
 
 function setupSrikandiManual() {
@@ -415,6 +471,7 @@ function syncSrikandi_(payload) {
         label: mapping.label,
         sheetName: mapping.sheetName,
         status: 'error',
+        errorType: err && err.errorType ? err.errorType : '',
         httpCode: err && err.httpCode ? err.httpCode : '',
         methodUsed: err && err.method ? String(err.method).toUpperCase() : '',
         rowCount: 0,
@@ -439,7 +496,7 @@ function syncSrikandi_(payload) {
   return {
     skipped: false,
     status: getSyncStatus_(successCount, errorCount, emptyCount, skippedCount),
-    tokenAgent,
+    tokenAgent: publicSrikandiTokenAgent_(tokenAgent),
     startedAt,
     finishedAt,
     totalRows,
@@ -450,6 +507,12 @@ function syncSrikandi_(payload) {
     nextSyncAt: getNextSyncAt_(startedAt, cooldown),
     summaries
   };
+}
+
+function publicSrikandiTokenAgent_(tokenAgent) {
+  const result = Object.assign({}, tokenAgent);
+  delete result.token;
+  return result;
 }
 
 function refreshSrikandiTokenIfConfigured_(config, currentToken) {
@@ -562,37 +625,26 @@ function syncSrikandiMapping_(mapping, config, token, syncedAt) {
   const tokenPayload = getSrikandiTokenPayload_(token);
   const payload = getSrikandiRequestPayload_(mapping, config, tokenPayload, 'full');
   const retryPayload = getSrikandiRequestPayload_(mapping, config, tokenPayload, 'compact');
-  let response;
+  let responseBundle;
   try {
-    response = fetchSrikandiWithRetry_(url, {
-      method: config[mapping.methodKey] || mapping.defaultMethod || 'POST',
-      payload,
-      retryPayload,
-      contentType: config[mapping.contentTypeKey] || mapping.defaultContentType || 'application/x-www-form-urlencoded'
-    }, token);
+    responseBundle = fetchSrikandiMappingPages_(url, mapping, config, token, payload, retryPayload);
   } catch (err) {
     if (mapping.key === 'log_koordinasi' && isLogStaffJenisInvalid_(err)) {
       const fallbackResponse = retryLogStaffOutJenisCandidates_(url, mapping, config, token, tokenPayload);
       if (fallbackResponse) {
-        response = fallbackResponse;
+        responseBundle = buildSrikandiResponseBundle_([fallbackResponse]);
       } else {
         err.message = (err && err.message ? err.message : String(err)) +
           ' Jenis yang dipakai: ' + getLogStaffOutJenis_(config) +
           '. Kandidat otomatis belum cocok. Ambil nilai jenis asli dari Network tab SRIKANDI lalu isi ke log_koordinasi_jenis.';
         throw err;
       }
-    } else if (mapping.key === 'log_koordinasi') {
-      err.message = (err && err.message ? err.message : String(err)) +
-        ' Jenis yang dipakai: ' + getLogStaffOutJenis_(config) +
-        '. Jika masih tidak valid, ubah value log_koordinasi_jenis di sheet konfigurasi sesuai payload asli SRIKANDI.';
-      throw err;
     } else {
       throw err;
     }
   }
-  const extracted = extractSrikandiRecordsWithMeta_(response.json);
-  const records = extracted.records;
-  const writeResult = writeRecordsToSheet_(mapping.sheetName, records, syncedAt);
+  const records = responseBundle.records;
+  const writeResult = writeRecordsToSheet_(mapping.sheetName, records, syncedAt, mapping.key);
   const rowCount = writeResult.total || 0;
   const isEmpty = rowCount === 0;
 
@@ -601,17 +653,88 @@ function syncSrikandiMapping_(mapping, config, token, syncedAt) {
     label: mapping.label,
     sheetName: mapping.sheetName,
     status: isEmpty ? 'empty' : 'success',
-    httpCode: response.code,
-    methodUsed: response.method ? String(response.method).toUpperCase() : '',
+    httpCode: responseBundle.httpCode,
+    methodUsed: responseBundle.methodUsed,
     rowCount,
+    remoteTotal: responseBundle.remoteTotal || 0,
+    pageCount: responseBundle.pageCount || 1,
     insertedCount: writeResult.inserted || 0,
     updatedCount: writeResult.updated || 0,
     unchangedCount: writeResult.unchanged || 0,
-    responseKeys: extracted.responseKeys,
+    responseKeys: responseBundle.responseKeys,
     message: isEmpty
       ? 'API merespons, tetapi data array kosong atau format response belum dikenali.'
-      : response.retryNote || ('Data berhasil disinkronkan. Baru: ' + (writeResult.inserted || 0) + ', update: ' + (writeResult.updated || 0) + ', tetap: ' + (writeResult.unchanged || 0) + '.')
+      : responseBundle.retryNote || ('Data berhasil disinkronkan. Baru: ' + (writeResult.inserted || 0) + ', update: ' + (writeResult.updated || 0) + ', tetap: ' + (writeResult.unchanged || 0) + '. Halaman API: ' + (responseBundle.pageCount || 1) + '.')
   };
+}
+
+function fetchSrikandiMappingPages_(url, mapping, config, token, payload, retryPayload) {
+  const baseRequest = {
+      method: config[mapping.methodKey] || mapping.defaultMethod || 'POST',
+      payload,
+      retryPayload,
+      contentType: config[mapping.contentTypeKey] || mapping.defaultContentType || 'application/x-www-form-urlencoded'
+  };
+
+  const firstResponse = fetchSrikandiWithRetry_(url, baseRequest, token);
+  const firstMeta = extractSrikandiRecordsWithMeta_(firstResponse.json);
+  const pageSize = getSrikandiPageSizeFromPayload_(payload, mapping);
+  const remoteTotal = firstMeta.remoteTotal || 0;
+  const shouldPage = mapping.payloadProfile === 'naskah' && pageSize > 0 && remoteTotal > firstMeta.records.length;
+  if (!shouldPage) return buildSrikandiResponseBundle_([firstResponse]);
+
+  const responses = [firstResponse];
+  const maxPages = Math.min(8, Math.ceil(remoteTotal / pageSize));
+
+  for (let pageIndex = 1; pageIndex < maxPages; pageIndex++) {
+    const start = pageIndex * pageSize;
+    const pagePayload = upsertPayloadParam_(payload, 'start', String(start));
+    const pageRetryPayload = upsertPayloadParam_(retryPayload || payload, 'start', String(start));
+    const pageResponse = fetchSrikandiWithRetry_(url, {
+      method: baseRequest.method,
+      payload: pagePayload,
+      retryPayload: pageRetryPayload,
+      contentType: baseRequest.contentType
+    }, token);
+    responses.push(pageResponse);
+
+    const pageMeta = extractSrikandiRecordsWithMeta_(pageResponse.json);
+    if (!pageMeta.records.length || pageMeta.records.length < pageSize) break;
+  }
+
+  return buildSrikandiResponseBundle_(responses);
+}
+
+function buildSrikandiResponseBundle_(responses) {
+  const allRecords = [];
+  let remoteTotal = 0;
+  let responseKeys = [];
+  let retryNote = '';
+
+  (responses || []).forEach(function(response) {
+    const extracted = extractSrikandiRecordsWithMeta_(response.json);
+    allRecords.push.apply(allRecords, extracted.records || []);
+    if (extracted.remoteTotal > remoteTotal) remoteTotal = extracted.remoteTotal;
+    if (!responseKeys.length) responseKeys = extracted.responseKeys || [];
+    if (!retryNote && response.retryNote) retryNote = response.retryNote;
+  });
+
+  return {
+    records: allRecords,
+    remoteTotal,
+    responseKeys,
+    retryNote,
+    pageCount: (responses || []).length,
+    httpCode: responses && responses[0] ? responses[0].code : '',
+    methodUsed: responses && responses[0] && responses[0].method ? String(responses[0].method).toUpperCase() : ''
+  };
+}
+
+function getSrikandiPageSizeFromPayload_(payload, mapping) {
+  const key = mapping && mapping.payloadProfile === 'naskah' ? 'length' : 'rows';
+  const value = getPayloadParamValue_(payload, key);
+  const size = Number(value || 0);
+  return Number.isFinite(size) && size > 0 ? size : 0;
 }
 
 function getSrikandiRequestPayload_(mapping, config, tokenPayload, mode) {
@@ -634,8 +757,12 @@ function normalizeSrikandiPayloadLimit_(mapping, payload) {
   } else if (profile === 'koordinasi_masuk') {
     next = upsertPayloadParam_(next, 'rows', '500');
     next = upsertPayloadParam_(next, 'cursor', 'null');
+  } else if (profile === 'disposisi_masuk') {
+    next = next.replace(/(^|&)rows(\d+)/i, '$1rows=$2');
+    next = upsertPayloadParam_(next, 'rows', '2000');
+    next = upsertPayloadParam_(next, 'cursor', 'null');
   } else {
-    next = upsertPayloadParam_(next, 'length', '500');
+    next = upsertPayloadParam_(next, 'length', '2000');
     next = upsertPayloadParam_(next, 'start', '0');
   }
 
@@ -658,18 +785,28 @@ function upsertPayloadParam_(payload, key, value) {
 }
 
 function shouldUseGeneratedPayload_(mapping, payload) {
+  if (mapping && mapping.defaultPayload && String(payload).trim() === mapping.defaultPayload.trim()) return true;
   if (isLegacyDefaultSrikandiPayload_(payload)) return true;
   if (mapping && mapping.payloadProfile === 'koordinasi_masuk') {
     const normalized = String(payload || '').replace(/\s+/g, '').toLowerCase();
     return normalized.indexOf('tindak_lanjut_jenis=koordinasi') === -1 ||
       normalized.indexOf('disposisi_jenis=masuk') === -1;
   }
+  if (mapping && mapping.payloadProfile === 'disposisi_masuk') {
+    const normalized = String(payload || '').replace(/\s+/g, '').toLowerCase();
+    return isLegacyDefaultSrikandiPayload_(payload) ||
+      normalized.indexOf('tindak_lanjut_jenis=disposisi') === -1 ||
+      normalized.indexOf('disposisi_jenis=masuk') === -1 ||
+      normalized.indexOf('rows=') === -1 ||
+      normalized.indexOf('rows2000') !== -1;
+  }
   return false;
 }
 
 function isLegacyDefaultSrikandiPayload_(payload) {
   const normalized = String(payload || '').replace(/\s+/g, '').toLowerCase();
-  return normalized === 'draw=1&start=0&length=500&search[value]=&search[regex]=false';
+  return normalized === 'draw=1&start=0&length=500&search[value]=&search[regex]=false' ||
+    normalized === 'draw=1&start=0&length=2000&search[value]=&search[regex]=false';
 }
 
 function getSrikandiTokenPayload_(token) {
@@ -686,7 +823,7 @@ function buildDefaultSrikandiPayload_(mapping, tokenPayload, mode, config) {
   const userId = tokenPayload.id || tokenPayload.sub || '';
   const organisationId = tokenPayload.organisasi_id || '';
   const publicOrganisationId = tokenPayload.public_organisasi_id || '';
-  const roleId = tokenPayload.role || '';
+  const roleId = tokenPayload.role_id || tokenPayload.role || '';
   const groupRole = tokenPayload.group_role || '';
 
   if (profile === 'log_staff_out') {
@@ -729,9 +866,33 @@ function buildDefaultSrikandiPayload_(mapping, tokenPayload, mode, config) {
     return encodePayloadPairs_(pairs);
   }
 
+  if (profile === 'disposisi_masuk') {
+    addPayloadPair_(pairs, 'cursor', 'null');
+    addPayloadPair_(pairs, 'rows', '2000');
+    addPayloadPair_(pairs, 'sortField', '');
+    addPayloadPair_(pairs, 'sortOrder', 'null');
+    addPayloadPair_(pairs, 'search', '');
+    addPayloadPair_(pairs, 'role_id', roleId);
+    addPayloadPair_(pairs, 'group_role', groupRole);
+    addPayloadPair_(pairs, 'user_id', userId);
+    addPayloadPair_(pairs, 'organisasi_id', organisationId);
+    addPayloadPair_(pairs, 'public_organisasi_id', publicOrganisationId);
+    addPayloadPair_(pairs, 'tindak_lanjut_jenis', 'DISPOSISI');
+    addPayloadPair_(pairs, 'disposisi_jenis', 'MASUK');
+    addPayloadPair_(pairs, 'filters[tanggal_disposisi][value]', '');
+    addPayloadPair_(pairs, 'filters[tanggal_naskah][value]', '');
+    addPayloadPair_(pairs, 'filters[uraian][value]', '');
+    addPayloadPair_(pairs, 'filters[instruksi][value]', '');
+    addPayloadPair_(pairs, 'filters[catatan][value]', '');
+    addPayloadPair_(pairs, 'filters[status_baca][value]', '');
+    addPayloadPair_(pairs, 'filters[status_tindak_lanjut][value]', '');
+    addPayloadPair_(pairs, 'filters[status_berkas][value]', '');
+    return encodePayloadPairs_(pairs);
+  }
+
   addPayloadPair_(pairs, 'draw', '1');
   addPayloadPair_(pairs, 'start', '0');
-  addPayloadPair_(pairs, 'length', '500');
+  addPayloadPair_(pairs, 'length', '2000');
   addPayloadPair_(pairs, 'search[value]', '');
   addPayloadPair_(pairs, 'search[regex]', 'false');
   addPayloadPair_(pairs, 'order[0][column]', '0');
@@ -881,7 +1042,7 @@ function getSyncStatus_(successCount, errorCount, emptyCount, skippedCount) {
 function fetchSrikandiWithRetry_(url, request, token) {
   const firstMethod = String(request.method || 'POST').toUpperCase();
   try {
-    return fetchSrikandi_(url, request, token);
+    return fetchSrikandiWithConnectionRetry_(url, request, token);
   } catch (firstErr) {
     if (!isSrikandiMethodError_(firstErr)) throw firstErr;
 
@@ -893,14 +1054,55 @@ function fetchSrikandiWithRetry_(url, request, token) {
     };
 
     try {
-      const retryResponse = fetchSrikandi_(url, retryRequest, token);
-      retryResponse.retryNote = 'Request pertama memakai ' + firstMethod + ' terkena 405, berhasil setelah dicoba ulang memakai ' + retryMethod + '.';
+      const retryResponse = fetchSrikandiWithConnectionRetry_(url, retryRequest, token);
+      retryResponse.retryNote = [
+        'Request pertama memakai ' + firstMethod + ' terkena 405, berhasil setelah dicoba ulang memakai ' + retryMethod + '.',
+        retryResponse.retryNote || ''
+      ].filter(Boolean).join(' ');
       return retryResponse;
     } catch (secondErr) {
       secondErr.message = 'Method ' + firstMethod + ' terkena 405 dan retry ' + retryMethod + ' juga gagal. ' + (secondErr.message || String(secondErr));
       throw secondErr;
     }
   }
+}
+
+// Only list requests use this retry; token refresh requests are not replayed.
+function fetchSrikandiWithConnectionRetry_(url, request, token) {
+  try {
+    return fetchSrikandi_(url, request, token);
+  } catch (err) {
+    if (!err || err.errorType !== 'connection') throw err;
+    Utilities.sleep(1000);
+    const response = fetchSrikandi_(url, request, token);
+    response.retryNote = 'Koneksi pertama gagal; request yang sama berhasil setelah satu kali percobaan ulang.';
+    return response;
+  }
+}
+
+function srikandiRequestError_(err, method, url) {
+  const original = err && err.message ? err.message : String(err);
+  const target = String(url || '').split(/[?#]/)[0];
+  let errorType = 'request';
+  let message = 'Apps Script gagal mengirim request ke ' + target + '. Periksa log eksekusi Apps Script.';
+
+  if (/address unavailable|alamat tidak tersedia|dns|name resolution|host.*not found|could not resolve|timed?\s*out|connection|koneksi|ssl|tls|certificate|sertifikat|network|jaringan/i.test(original)) {
+    errorType = 'connection';
+    message = 'Koneksi Apps Script ke ' + target + ' gagal sebelum menerima respons HTTP. ' +
+      'Jalankan cekAksesSrikandi dari editor Apps Script. Jika berulang, periksa DNS, TLS, atau pembatasan akses dari jaringan Google bersama pengelola API.';
+  } else if (/permission|authorization|otorisasi|izin|script\.external_request/i.test(original)) {
+    errorType = 'authorization';
+    message = 'Apps Script belum memiliki izin request eksternal. Jalankan authorizeExternalRequest dari editor dan setujui izin script.external_request.';
+  } else if (/invalid (argument|url)|url.*(invalid|tidak valid)|argumen.*tidak valid/i.test(original)) {
+    errorType = 'url';
+    message = 'URL atau parameter request Apps Script tidak valid untuk ' + target + '. Periksa URL endpoint dan konfigurasi request.';
+  }
+
+  return Object.assign(new Error(message), {
+    errorType: errorType,
+    httpCode: '',
+    method: method
+  });
 }
 
 function isSrikandiMethodError_(err) {
@@ -931,7 +1133,12 @@ function fetchSrikandi_(url, request, token) {
       (/^\s*[\[{]/.test(payload) ? 'application/json' : 'application/x-www-form-urlencoded');
   }
 
-  const res = UrlFetchApp.fetch(targetUrl, options);
+  let res;
+  try {
+    res = UrlFetchApp.fetch(targetUrl, options);
+  } catch (err) {
+    throw srikandiRequestError_(err, method, targetUrl);
+  }
   const code = res.getResponseCode();
   const text = res.getContentText() || '';
   if (code < 200 || code >= 300) {
@@ -942,15 +1149,15 @@ function fetchSrikandi_(url, request, token) {
     });
   }
 
+  let json;
   try {
-    const json = JSON.parse(text);
-    const apiError = detectSrikandiApiError_(json);
-    if (apiError) throw new Error(apiError);
-    return { code, json, method };
+    json = JSON.parse(text);
   } catch (err) {
-    if (err && err.message && err.message.indexOf('API SRIKANDI') === 0) throw err;
-    throw new Error('Response SRIKANDI bukan JSON valid: ' + text.slice(0, 200));
+    throw Object.assign(new Error('Response SRIKANDI bukan JSON valid: ' + text.slice(0, 200)), { httpCode: code, method: method });
   }
+  const apiError = detectSrikandiApiError_(json);
+  if (apiError) throw Object.assign(new Error(apiError), { httpCode: code, method: method, errorType: 'api' });
+  return { code, json, method };
 }
 
 function normalizeSrikandiToken_(value) {
@@ -994,8 +1201,6 @@ function detectSrikandiApiError_(json) {
     json.response && json.response.message
   ].filter(Boolean).join(' ');
   const text = String(fields || '').toLowerCase();
-  if (!text) return '';
-
   const authKeywords = [
     'unauthorized',
     'unauthenticated',
@@ -1008,13 +1213,16 @@ function detectSrikandiApiError_(json) {
     'token kadaluarsa',
     'sesi berakhir'
   ];
-  const isExplicitFailure = json.status === false || json.success === false || json.ok === false;
+  const isExplicitFailure = json.status === false || json.success === false || json.ok === false ||
+    Number(json.status) >= 400 || Number(json.success) >= 400 || Number(json.code) >= 400 || Boolean(json.error);
   const isAuthMessage = authKeywords.some(function(keyword) {
     return text.indexOf(keyword) !== -1;
   });
-  return isExplicitFailure && isAuthMessage
-    ? 'API SRIKANDI menolak token: ' + String(fields).slice(0, 240)
-    : '';
+  if (isAuthMessage) return 'API SRIKANDI menolak token: ' + String(fields).slice(0, 240);
+  if (isExplicitFailure || /jenis.*(tidak valid|invalid)/i.test(text)) {
+    return 'API SRIKANDI gagal: ' + String(fields || 'Respons menyatakan request gagal.').slice(0, 240);
+  }
+  return '';
 }
 
 function extractSrikandiRecords_(value) {
@@ -1033,6 +1241,7 @@ function extractSrikandiRecords_(value) {
 
   const keys = Object.keys(value);
   for (let i = 0; i < keys.length; i++) {
+    if (['error', 'errors', 'meta', 'metadata', 'pagination', 'paging', 'links', 'filters', 'columns'].indexOf(keys[i]) !== -1) continue;
     const nestedValue = value[keys[i]];
     if (Array.isArray(nestedValue)) return nestedValue;
     if (nestedValue && typeof nestedValue === 'object') {
@@ -1047,19 +1256,110 @@ function extractSrikandiRecords_(value) {
 function extractSrikandiRecordsWithMeta_(value) {
   return {
     records: extractSrikandiRecords_(value),
+    remoteTotal: extractSrikandiTotal_(value),
     responseKeys: value && typeof value === 'object' && !Array.isArray(value)
       ? Object.keys(value).slice(0, 20)
       : []
   };
 }
 
-function writeRecordsToSheet_(sheetName, records, syncedAt) {
+function extractSrikandiTotal_(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return 0;
+
+  const directTotal = extractDirectSrikandiTotal_(value);
+  if (directTotal) return directTotal;
+
+  const containers = ['result', 'data', 'meta', 'metadata', 'pagination', 'paging', 'page'];
+  for (let i = 0; i < containers.length; i++) {
+    const nested = value[containers[i]];
+    if (!nested || typeof nested !== 'object' || Array.isArray(nested)) continue;
+
+    const nestedDirect = extractDirectSrikandiTotal_(nested);
+    if (nestedDirect) return nestedDirect;
+
+    for (let j = 0; j < containers.length; j++) {
+      const child = nested[containers[j]];
+      if (!child || typeof child !== 'object' || Array.isArray(child)) continue;
+      const childDirect = extractDirectSrikandiTotal_(child);
+      if (childDirect) return childDirect;
+    }
+  }
+
+  return 0;
+}
+
+function extractDirectSrikandiTotal_(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return 0;
+
+  let preferredTotal = 0;
+  let fallbackTotal = 0;
+  const keys = Object.keys(value);
+
+  keys.forEach(function(key) {
+    const raw = value[key];
+    if (!isSrikandiTotalKey_(key) || raw === null || typeof raw === 'object') return;
+
+    const total = parseSrikandiCount_(raw);
+    if (!Number.isFinite(total) || total <= 0) return;
+
+    if (isPreferredSrikandiTotalKey_(key)) {
+      if (total > preferredTotal) preferredTotal = total;
+    } else if (total > fallbackTotal) {
+      fallbackTotal = total;
+    }
+  });
+
+  return preferredTotal || fallbackTotal;
+}
+
+function isSrikandiTotalKey_(key) {
+  const normalized = String(key || '').toLowerCase().replace(/[^a-z0-9]+/g, '');
+  return [
+    'recordstotal',
+    'recordsfiltered',
+    'itotalrecords',
+    'itotaldisplayrecords',
+    'total',
+    'totaldata',
+    'totalrows',
+    'totalrecords',
+    'totalcount',
+    'totalitems',
+    'totalall',
+    'jumlah',
+    'jumlahdata',
+    'count'
+  ].indexOf(normalized) !== -1;
+}
+
+function isPreferredSrikandiTotalKey_(key) {
+  const normalized = String(key || '').toLowerCase().replace(/[^a-z0-9]+/g, '');
+  return [
+    'recordstotal',
+    'itotalrecords',
+    'totaldata',
+    'totalrecords',
+    'totalrows',
+    'jumlahdata'
+  ].indexOf(normalized) !== -1;
+}
+
+function parseSrikandiCount_(value) {
+  if (value === undefined || value === null || value === '') return 0;
+  const raw = String(value).trim();
+  const digits = raw.replace(/[^\d]/g, '');
+  if (!digits) return 0;
+  const total = Number(digits);
+  return Number.isFinite(total) ? total : 0;
+}
+
+function writeRecordsToSheet_(sheetName, records, syncedAt, sourceKey) {
   if (!records || !records.length) {
     return { total: 0, inserted: 0, updated: 0, unchanged: 0 };
   }
 
   const flattened = records.map(function(record) {
-    return flattenRecord_(enrichSrikandiRecord_(record));
+    return flattenRecord_(enrichSrikandiRecord_(record, sourceKey));
   });
   const sheet = ensureSheet_(sheetName);
   const existingRows = sheet.getDataRange().getDisplayValues();
@@ -1130,10 +1430,16 @@ function writeRecordsToSheet_(sheetName, records, syncedAt) {
     ]);
   });
 
-  sheet.clearContents();
+  ensureSheetCapacity_(sheet, values.length + 1, headers.length);
   sheet.getRange(1, 1, 1, headers.length).setValues([headers]);
   sheet.getRange(2, 1, values.length, headers.length).setValues(values);
-  sheet.autoResizeColumns(1, Math.min(headers.length, 20));
+  // Clear only obsolete cells after the new values have been written.
+  if (existingRows.length > values.length + 1) {
+    sheet.getRange(values.length + 2, 1, existingRows.length - values.length - 1, Math.max(headers.length, existingHeaders.length)).clearContent();
+  }
+  if (existingHeaders.length > headers.length) {
+    sheet.getRange(1, headers.length + 1, values.length + 1, existingHeaders.length - headers.length).clearContent();
+  }
   return {
     total: incoming.length,
     sheetRows: values.length,
@@ -1164,9 +1470,13 @@ function getRecordIdentity_(record, index) {
     'nomor_surat',
     'naskah_masuk.id',
     'naskah_masuk.nomor',
+    'naskah_masuk.nomor_surat',
+    'naskah_masuk.nomor_naskah',
     'histori_naskah.id',
     'histori_naskah.naskah_masuk.id',
-    'histori_naskah.naskah_masuk.nomor'
+    'histori_naskah.naskah_masuk.nomor',
+    'histori_naskah.naskah_masuk.nomor_surat',
+    'histori_naskah.naskah_masuk.nomor_naskah'
   ];
 
   for (let i = 0; i < candidates.length; i++) {
@@ -1199,7 +1509,7 @@ function stableRecordHash_(record) {
   }).join('');
 }
 
-function enrichSrikandiRecord_(record) {
+function enrichSrikandiRecord_(record, sourceKey) {
   if (!record || typeof record !== 'object' || Array.isArray(record)) return record;
 
   const next = Object.assign({}, record);
@@ -1227,6 +1537,7 @@ function enrichSrikandiRecord_(record) {
   const tujuanBaca = tujuan.map(function(item) {
     if (item.is_read === true) return 'Sudah dibaca';
     if (item.is_read === false) return 'Belum dibaca';
+    if (item.read_at || item.seen_at || item.tanggal_dilihat) return 'Sudah dibaca';
     return '';
   }).filter(Boolean);
 
@@ -1236,6 +1547,15 @@ function enrichSrikandiRecord_(record) {
   next.kepada_jabatan = tujuanJabatan.join(', ');
   next.kepada_status = tujuanStatus.join(', ');
   next.kepada_status_baca = tujuanBaca.join(', ');
+  next.status_baca = record.status_baca || tindakLanjut.status_baca || naskah.status_baca || next.kepada_status_baca || '';
+  next.is_read = record.is_read !== undefined && record.is_read !== null
+    ? record.is_read
+    : tindakLanjut.is_read !== undefined && tindakLanjut.is_read !== null
+      ? tindakLanjut.is_read
+      : naskah.is_read !== undefined && naskah.is_read !== null
+        ? naskah.is_read
+        : '';
+  next.tanggal_dilihat = record.tanggal_dilihat || record.read_at || record.seen_at || tindakLanjut.tanggal_dilihat || tindakLanjut.read_at || naskah.tanggal_dilihat || naskah.read_at || '';
   next.kepada = tujuan.map(function(item) {
     return [
       item.user_nama || '',
@@ -1246,7 +1566,9 @@ function enrichSrikandiRecord_(record) {
 
   next.naskah_masuk_id = record.naskah_masuk_id || tindakLanjut.naskah_masuk_id || naskah.id || record.id_naskah || '';
   next.id_naskah = record.id_naskah || naskah.id || '';
-  next.nomor_naskah = naskah.nomor || naskah.nomor_naskah || record.nomor_naskah || record.nomor_surat || tindakLanjut.nomor_naskah || '';
+  const nomorSurat = naskah.nomor_surat || naskah.nomor || naskah.nomor_naskah || record.nomor_surat || record.nomor_naskah || tindakLanjut.nomor_surat || tindakLanjut.nomor_naskah || '';
+  next.nomor_naskah = nomorSurat;
+  next.nomor_surat = nomorSurat;
   next.perihal = naskah.hal || naskah.perihal || naskah.ringkasan || record.hal || record.perihal || tindakLanjut.hal || tindakLanjut.perihal || '';
   next.hal = next.perihal;
   next.nama_pengirim = naskah.nama_pengirim || record.nama_pengirim || tindakLanjut.nama_pengirim || '';
@@ -1254,8 +1576,16 @@ function enrichSrikandiRecord_(record) {
   next.jabatan_pengirim = naskah.jabatan_pengirim || record.jabatan_pengirim || tindakLanjut.jabatan_pengirim || '';
   next.tanggal_naskah = naskah.tanggal || naskah.tanggal_naskah || record.tanggal_naskah || tindakLanjut.tanggal_naskah || '';
   next.tanggal_diterima = naskah.received_at || naskah.tanggal_diterima || record.tanggal_diterima || '';
-  next.tanggal_disposisi = record.tanggal_disposisi || tindakLanjut.created_at || record.created_at || '';
-  next.tanggal_koordinasi = histori.tanggal || record.tanggal_koordinasi || record.created_at || tindakLanjut.created_at || '';
+  const tanggalDisposisi = record.tanggal_disposisi || tindakLanjut.created_at || record.created_at || '';
+  const tanggalKoordinasi = histori.tanggal || record.tanggal_koordinasi || record.created_at || tindakLanjut.created_at || '';
+  const waktuDisposisi = new Date(tanggalDisposisi).getTime();
+  const waktuKoordinasi = new Date(tanggalKoordinasi).getTime();
+  const tanggalLogTertukar = sourceKey === 'log_koordinasi' &&
+    !isNaN(waktuDisposisi) && !isNaN(waktuKoordinasi) &&
+    waktuKoordinasi < waktuDisposisi;
+
+  next.tanggal_disposisi = tanggalLogTertukar ? tanggalKoordinasi : tanggalDisposisi;
+  next.tanggal_koordinasi = tanggalLogTertukar ? tanggalDisposisi : tanggalKoordinasi;
   next.catatan_koordinasi = record.catatan || record.catatan_koordinasi || histori.pesan || tindakLanjut.catatan || '';
   next.jenis_log = record.jenis || histori.jenis_naskah || '';
   next.file_naskah = naskah.file_name_original || naskah.file || record.file_naskah || '';
@@ -1350,18 +1680,17 @@ function formatSheetValue_(value) {
 
 function ensureSrikandiConfigSheet_() {
   const sheet = ensureSheet_(SIMAS_CONFIG.srikandi.configSheet);
-  const existing = readKeyValueSheet_(sheet);
+  const existingRows = sheet.getDataRange().getDisplayValues();
   const rows = getSrikandiConfigRows_();
 
-  if (!Object.keys(existing).length) {
+  if (!existingRows.some(function(row) { return String(row[0] || '').trim(); })) {
     sheet.clearContents();
     sheet.getRange(1, 1, rows.length, rows[0].length).setValues(rows);
     sheet.autoResizeColumns(1, 3);
     return sheet;
   }
 
-  upsertSrikandiConfigRows_(sheet, rows);
-  sheet.autoResizeColumns(1, 3);
+  upsertSrikandiConfigRows_(sheet, rows, existingRows);
   return sheet;
 }
 
@@ -1380,15 +1709,17 @@ function getSrikandiConfigRows_() {
     ['cooldown_minutes', String(SIMAS_CONFIG.srikandi.cooldownMinutes), 'Jeda minimal pemakaian token/API. Default 60 menit.'],
     ['last_attempt_at', '', 'Diisi otomatis saat sync dimulai.'],
     ['last_success_at', '', 'Diisi otomatis saat sync berhasil.'],
-    ['disposisi_url', '', 'ISI INI SAJA: endpoint API Disposisi Masuk.'],
+    ['disposisi_total_override', '', 'Opsional. Isi total Disposisi dari halaman SRIKANDI jika metadata API tidak terbaca. Contoh: 1114.'],
+    ['koordinasi_total_override', '', 'Opsional. Isi total Koordinasi dari halaman SRIKANDI jika metadata API tidak terbaca. Contoh: 30.'],
+    ['disposisi_url', 'https://api.arsip.go.id/naskah-masuk/api/naskah-dinas/disposisi/list', 'Endpoint API Disposisi Masuk SRIKANDI.'],
     ['disposisi_method', 'POST', 'Otomatis. Tidak perlu diubah kecuali endpoint wajib GET.'],
-    ['disposisi_payload', 'draw=1&start=0&length=500&search[value]=&search[regex]=false', 'Otomatis. Payload default untuk endpoint list/DataTables.'],
+    ['disposisi_payload', 'cursor=null&rows=2000&sortField=&sortOrder=null&search=&tindak_lanjut_jenis=DISPOSISI&disposisi_jenis=MASUK&filters%5Btanggal_disposisi%5D%5Bvalue%5D=&filters%5Btanggal_naskah%5D%5Bvalue%5D=&filters%5Buraian%5D%5Bvalue%5D=&filters%5Binstruksi%5D%5Bvalue%5D=&filters%5Bcatatan%5D%5Bvalue%5D=&filters%5Bstatus_baca%5D%5Bvalue%5D=&filters%5Bstatus_tindak_lanjut%5D%5Bvalue%5D=&filters%5Bstatus_berkas%5D%5Bvalue%5D=', 'Otomatis. Payload Disposisi Masuk sesuai request SRIKANDI.'],
     ['disposisi_content_type', 'application/x-www-form-urlencoded', 'Otomatis.'],
-    ['koordinasi_url', '', 'ISI INI SAJA: endpoint API Koordinasi Masuk. Pakai URL dasar tanpa query jika memungkinkan.'],
+    ['koordinasi_url', 'https://api.arsip.go.id/naskah-masuk/api/naskah-dinas/disposisi/list', 'Endpoint API Koordinasi Masuk SRIKANDI. Pakai URL dasar tanpa query.'],
     ['koordinasi_method', 'POST', 'Otomatis. Tidak perlu diubah kecuali endpoint wajib GET.'],
     ['koordinasi_payload', 'cursor=null&rows=500&sortField=&sortOrder=null&search=&tindak_lanjut_jenis=KOORDINASI&disposisi_jenis=MASUK', 'Otomatis. Payload Koordinasi Masuk sesuai request SRIKANDI.'],
     ['koordinasi_content_type', 'application/x-www-form-urlencoded', 'Otomatis.'],
-    ['log_koordinasi_url', '', 'ISI INI SAJA: endpoint API Log Staff Out/Log Koordinasi.'],
+    ['log_koordinasi_url', 'https://api.arsip.go.id/naskah-masuk/api/naskah-dinas/log-disposisi', 'Endpoint API Log Staff Out/Log Koordinasi SRIKANDI.'],
     ['log_koordinasi_jenis', 'KOORDINASI', 'Nilai parameter jenis untuk Log Staff Out/Log Koordinasi dari payload asli SRIKANDI.'],
     ['log_koordinasi_method', 'POST', 'Otomatis. Tidak perlu diubah kecuali endpoint wajib GET.'],
     ['log_koordinasi_payload', 'draw=1&start=0&length=500&search[value]=&search[regex]=false', 'Otomatis. Payload default untuk endpoint list/DataTables.'],
@@ -1396,8 +1727,9 @@ function getSrikandiConfigRows_() {
   ];
 }
 
-function upsertSrikandiConfigRows_(sheet, defaults) {
-  const rows = sheet.getDataRange().getDisplayValues();
+function upsertSrikandiConfigRows_(sheet, defaults, existingRows) {
+  const rows = existingRows || sheet.getDataRange().getDisplayValues();
+  const missingRows = [];
   const indexByKey = {};
   rows.forEach(function(row, index) {
     const key = String(row[0] || '').trim();
@@ -1407,6 +1739,7 @@ function upsertSrikandiConfigRows_(sheet, defaults) {
   if (String(rows[0] && rows[0][0] || '').trim() !== 'key') {
     sheet.insertRowBefore(1);
     sheet.getRange(1, 1, 1, 3).setValues([defaults[0]]);
+    rows.unshift(defaults[0]);
     Object.keys(indexByKey).forEach(function(key) {
       indexByKey[key] += 1;
     });
@@ -1419,20 +1752,23 @@ function upsertSrikandiConfigRows_(sheet, defaults) {
     const rowIndex = indexByKey[key];
 
     if (!rowIndex) {
-      sheet.appendRow(defaultRow);
+      missingRows.push(defaultRow);
       return;
     }
 
-    const valueCell = sheet.getRange(rowIndex, 2);
-    const descCell = sheet.getRange(rowIndex, 3);
-    const currentValue = String(valueCell.getDisplayValue() || '').trim();
+    const currentRow = rows[rowIndex - 1] || [];
+    const currentValue = String(currentRow[1] || '').trim();
     if ((!currentValue && defaultValue) || shouldRepairSrikandiConfigDefault_(key, currentValue, defaultValue)) {
-      valueCell.setValue(defaultValue);
+      sheet.getRange(rowIndex, 2).setValue(defaultValue);
     }
-    if (!String(descCell.getDisplayValue() || '').trim()) {
-      descCell.setValue(description);
+    if (!String(currentRow[2] || '').trim()) {
+      sheet.getRange(rowIndex, 3).setValue(description);
     }
   });
+  if (missingRows.length) {
+    ensureSheetCapacity_(sheet, rows.length + missingRows.length, 3);
+    sheet.getRange(rows.length + 1, 1, missingRows.length, 3).setValues(missingRows);
+  }
 }
 
 function shouldRepairSrikandiConfigDefault_(key, currentValue, defaultValue) {
@@ -1442,7 +1778,14 @@ function shouldRepairSrikandiConfigDefault_(key, currentValue, defaultValue) {
   const koordinasiProfile = 'cursor=null&rows=500&sortfield=&sortorder=null&search=&tindak_lanjut_jenis=koordinasi&disposisi_jenis=masuk';
 
   if (key === 'koordinasi_payload' && isLegacyDefaultSrikandiPayload_(currentValue)) return true;
-  if (key === 'disposisi_payload' && normalizedCurrent === koordinasiProfile) return true;
+  if (key === 'disposisi_payload' && (
+    normalizedCurrent === koordinasiProfile ||
+    isLegacyDefaultSrikandiPayload_(currentValue) ||
+    normalizedCurrent.indexOf('tindak_lanjut_jenis=disposisi') === -1 ||
+    normalizedCurrent.indexOf('disposisi_jenis=masuk') === -1 ||
+    normalizedCurrent.indexOf('rows=') === -1 ||
+    normalizedCurrent.indexOf('rows2000') !== -1
+  )) return true;
   return false;
 }
 
@@ -1455,8 +1798,10 @@ function ensureSrikandiSyncLogSheet_() {
 }
 
 function readSrikandiConfig_() {
-  const sheet = ensureSrikandiConfigSheet_();
-  return readKeyValueSheet_(sheet);
+  const defaults = {};
+  getSrikandiConfigRows_().slice(1).forEach(function(row) { defaults[row[0]] = row[1]; });
+  const sheet = getSpreadsheet_().getSheetByName(SIMAS_CONFIG.srikandi.configSheet);
+  return Object.assign(defaults, sheet ? readKeyValueSheet_(sheet) : {});
 }
 
 function readKeyValueSheet_(sheet) {
@@ -1470,7 +1815,7 @@ function readKeyValueSheet_(sheet) {
 }
 
 function writeSrikandiConfigValue_(key, value) {
-  const sheet = ensureSrikandiConfigSheet_();
+  const sheet = getSpreadsheet_().getSheetByName(SIMAS_CONFIG.srikandi.configSheet) || ensureSrikandiConfigSheet_();
   const rows = sheet.getDataRange().getDisplayValues();
   for (let i = 1; i < rows.length; i++) {
     if (String(rows[i][0] || '').trim() === key) {
@@ -1495,6 +1840,192 @@ function appendSrikandiSyncLog_(startedAt, finishedAt, summaries) {
     totalRows,
     JSON.stringify(summaries)
   ]);
+}
+
+function getLatestSrikandiSyncSummary_() {
+  const sheet = getSpreadsheet_().getSheetByName(SIMAS_CONFIG.srikandi.syncLogSheet);
+  if (!sheet) return { summaries: [] };
+  const lastRow = sheet.getLastRow();
+  if (lastRow <= 1) return { summaries: [] };
+  const columns = sheet.getLastColumn();
+  const headers = sheet.getRange(1, 1, 1, columns).getDisplayValues()[0];
+  const last = sheet.getRange(lastRow, 1, 1, columns).getDisplayValues()[0];
+  const summaryIndex = headers.indexOf('summary');
+  let summaries = [];
+
+  if (summaryIndex >= 0 && last[summaryIndex]) {
+    try {
+      summaries = JSON.parse(last[summaryIndex]);
+    } catch (error) {
+      summaries = [];
+    }
+  }
+
+  return {
+    startedAt: last[headers.indexOf('started_at')] || '',
+    finishedAt: last[headers.indexOf('finished_at')] || '',
+    status: last[headers.indexOf('status')] || '',
+    totalRows: Number(last[headers.indexOf('total_rows')] || 0) || 0,
+    summaries: Array.isArray(summaries) ? summaries : []
+  };
+}
+
+function getSrikandiTotalsFromSummaries_(summaries, config) {
+  config = config || {};
+  const totals = {
+    disposisi: 0,
+    koordinasi: 0,
+    koordinasiMasuk: 0,
+    logKoordinasi: 0
+  };
+
+  (summaries || []).forEach(function(item) {
+    const key = String(item && item.key || '').trim();
+    const value = Number(item && item.remoteTotal || 0) || 0;
+    if (!key || value <= 0) return;
+    if (key === 'disposisi') totals.disposisi = value;
+    if (key === 'koordinasi') {
+      totals.koordinasi = value;
+      totals.koordinasiMasuk = value;
+    }
+    if (key === 'log_koordinasi') totals.logKoordinasi = value;
+  });
+
+  const disposisiOverride = parseSrikandiCount_(config.disposisi_total_override);
+  const koordinasiOverride = parseSrikandiCount_(config.koordinasi_total_override);
+  if (disposisiOverride > 0) totals.disposisi = disposisiOverride;
+  if (koordinasiOverride > 0) {
+    totals.koordinasi = koordinasiOverride;
+    totals.koordinasiMasuk = koordinasiOverride;
+  }
+
+  return totals;
+}
+
+function getSrikandiReadTotalsFromSheets_(sheets) {
+  const disposisiRead = getSrikandiReadTotalsFromRows_(sheets && sheets.suratMasuk);
+  const koordinasiRead = getSrikandiReadTotalsFromRows_(sheets && sheets.koordinasiMasuk);
+  const sudahDibaca = disposisiRead.sudahDibaca + koordinasiRead.sudahDibaca;
+  const belumDibaca = disposisiRead.belumDibaca + koordinasiRead.belumDibaca;
+  const readTotal = sudahDibaca + belumDibaca;
+
+  if (!readTotal) {
+    const logRead = getSrikandiReadTotalsFromRows_(sheets && sheets.logKoordinasi);
+    return {
+      sudahDibaca: logRead.sudahDibaca,
+      belumDibaca: logRead.belumDibaca,
+      readTotal: logRead.sudahDibaca + logRead.belumDibaca,
+      readSource: 'logKoordinasi'
+    };
+  }
+
+  return {
+    sudahDibaca,
+    belumDibaca,
+    readTotal,
+    readSource: 'naskah'
+  };
+}
+
+function getSrikandiReadTotalsFromRows_(rows) {
+  const output = {
+    sudahDibaca: 0,
+    belumDibaca: 0
+  };
+  if (!rows || rows.length <= 1) return output;
+
+  const headers = rows[0].map(normalizeKey_);
+  const readIndex = findHeader_(headers, [
+    'statusbaca',
+    'baca',
+    'isread',
+    'readstatus',
+    'read',
+    'kepadastatusbaca',
+    'tindaklanjutstatusbaca',
+    'tindaklanjutisread'
+  ]);
+  const disposisiIndex = findHeader_(headers, [
+    'disposisi',
+    'tindaklanjutdisposisi'
+  ]);
+  const seenAtIndex = findHeader_(headers, [
+    'tanggaldilihat',
+    'tgldilihat',
+    'dibacapada',
+    'waktubaca',
+    'readat',
+    'seenat',
+    'tindaklanjutreadat',
+    'tindaklanjuttanggaldilihat'
+  ]);
+
+  rows.slice(1).forEach(function(row) {
+    if (!row || !row.some(function(value) { return String(value || '').trim(); })) return;
+    const readValue = readIndex >= 0
+      ? cell_(row, readIndex)
+      : disposisiIndex >= 0
+        ? cell_(row, disposisiIndex)
+        : '';
+    const seenAt = seenAtIndex >= 0 ? cell_(row, seenAtIndex) : '';
+    const state = getSrikandiReadState_(readValue, seenAt);
+    if (state === true) output.sudahDibaca++;
+    else if (state === false) output.belumDibaca++;
+  });
+
+  return output;
+}
+
+function getSrikandiReadState_(value, seenAt) {
+  const seen = String(seenAt || '').trim();
+  if (seen && seen !== '-') return true;
+
+  if (value && typeof value === 'object') {
+    if (Array.isArray(value)) {
+      const states = value.map(function(item) {
+        return getSrikandiReadState_(item);
+      }).filter(function(state) {
+        return state !== null;
+      });
+      if (states.some(Boolean)) return true;
+      if (states.length) return false;
+      return null;
+    }
+
+    const objectSeenAt = value.read_at || value.readAt || value.seen_at || value.seenAt || value.tanggal_dilihat || value.tanggalDilihat;
+    if (String(objectSeenAt || '').trim() && String(objectSeenAt || '').trim() !== '-') return true;
+
+    const candidates = [
+      value.is_read,
+      value.isRead,
+      value.status_baca,
+      value.statusBaca,
+      value.kepada_status_baca,
+      value.read,
+      value.dibaca,
+      value.disposisi
+    ];
+    for (let i = 0; i < candidates.length; i++) {
+      const state = getSrikandiReadState_(candidates[i]);
+      if (state !== null) return state;
+    }
+    return null;
+  }
+
+  const raw = String(value || '').trim();
+  if ((raw.charAt(0) === '[' && raw.charAt(raw.length - 1) === ']') || (raw.charAt(0) === '{' && raw.charAt(raw.length - 1) === '}')) {
+    try {
+      return getSrikandiReadState_(JSON.parse(raw));
+    } catch (err) {
+      // Continue with plain text checks below.
+    }
+  }
+
+  const key = normalizeLookup_(raw);
+  if (!key) return null;
+  if (key.indexOf('sudah') !== -1 || key.indexOf('terbaca') !== -1 || key === 'dibaca' || key === 'read' || key === 'true' || key === '1' || key === 'ya' || key === 'yes') return true;
+  if (key.indexOf('belum') !== -1 || key.indexOf('tidak') !== -1 || key === 'unread' || key === 'false' || key === '0' || key === 'no') return false;
+  return null;
 }
 
 function getCooldownMinutes_(config) {
@@ -1539,6 +2070,23 @@ function queryParamKey_(part) {
   return normalizeQueryKey_(String(part || '').split('=')[0]);
 }
 
+function getPayloadParamValue_(payload, key) {
+  const targetKey = normalizeQueryKey_(key);
+  const parts = String(payload || '').replace(/^\?/, '').split('&').filter(Boolean);
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i];
+    if (queryParamKey_(part) !== targetKey) continue;
+    const pieces = String(part || '').split('=');
+    const raw = pieces.slice(1).join('=').replace(/\+/g, ' ');
+    try {
+      return decodeURIComponent(raw);
+    } catch (err) {
+      return raw;
+    }
+  }
+  return '';
+}
+
 function normalizeQueryKey_(key) {
   const text = String(key || '').replace(/\+/g, ' ');
   try {
@@ -1555,23 +2103,39 @@ function ensureSheet_(name) {
   return sheet;
 }
 
+function ensureSheetCapacity_(sheet, rows, columns) {
+  const currentRows = sheet.getMaxRows();
+  const currentColumns = sheet.getMaxColumns();
+  if (rows > currentRows) sheet.insertRowsAfter(currentRows, rows - currentRows);
+  if (columns > currentColumns) sheet.insertColumnsAfter(currentColumns, columns - currentColumns);
+}
+
 function getData_(session) {
   const suratMasukSheet = getSheetPayload_(SIMAS_CONFIG.sheets.suratMasuk);
   const logKoordinasiSheet = getSheetPayload_(SIMAS_CONFIG.sheets.logKoordinasi);
   const koordinasiMasukSheet = getSheetPayload_(SIMAS_CONFIG.sheets.koordinasiMasuk);
   const staffSheet = getSheetPayload_(SIMAS_CONFIG.sheets.staff);
+  const latestSrikandiSync = getLatestSrikandiSyncSummary_();
+  const srikandiTotals = getSrikandiTotalsFromSummaries_(latestSrikandiSync.summaries || [], readSrikandiConfig_());
   const sheets = {
     suratMasuk: suratMasukSheet.rows,
     logKoordinasi: logKoordinasiSheet.rows,
     koordinasiMasuk: koordinasiMasukSheet.rows,
     staff: staffSheet.rows
   };
+  const srikandiReadTotals = getSrikandiReadTotalsFromSheets_(sheets);
+  Object.assign(srikandiTotals, srikandiReadTotals);
 
   const staff = mergeStaffFromLogRows_(parseStaff_(sheets.staff), sheets.logKoordinasi);
+  // Authentication reads the original sheet separately; browser data needs no passwords.
+  sheets.staff = [['id', 'nama', 'jabatan']].concat(sanitizeStaff_(staff).map(function(item) {
+    return [item.id, item.nama, item.jabatan];
+  }));
   return {
     sheets,
     staff: sanitizeStaff_(staff),
     admin: { id: SIMAS_CONFIG.auth.admin.id, nama: SIMAS_CONFIG.auth.admin.nama },
+    config: readAppConfig_(),
     session: session || null,
     workflow: readWorkflow_(),
     meta: {
@@ -1579,6 +2143,8 @@ function getData_(session) {
       loadedAt: new Date().toISOString(),
       spreadsheetId: SIMAS_CONFIG.spreadsheetId,
       totalStaff: staff.length,
+      srikandiTotals,
+      latestSrikandiSync,
       sheetNames: {
         suratMasuk: suratMasukSheet.name,
         logKoordinasi: logKoordinasiSheet.name,
@@ -1598,10 +2164,126 @@ function getData_(session) {
   };
 }
 
+function getDefaultProcessStatuses_() {
+  return [
+    { value: 'Di-WA', label: 'Di-WA', icon: 'note', tone: 'outline', locked: true },
+    { value: 'Pending Proses', label: 'Pending', icon: 'hourglass', tone: 'warning', locked: true },
+    { value: 'Diproses', label: 'Sedang Diproses', icon: 'play', tone: 'success', locked: true },
+    { value: 'Selesai', label: 'Selesai', icon: 'checkCircle', tone: 'primary', locked: true }
+  ];
+}
+
+function ensureAppConfigSheet_() {
+  const spreadsheet = getSpreadsheet_();
+  let sheet = spreadsheet.getSheetByName(SIMAS_CONFIG.appConfigSheet);
+  if (!sheet) {
+    sheet = spreadsheet.insertSheet(SIMAS_CONFIG.appConfigSheet);
+  }
+  if (sheet.getLastRow() === 0) {
+    sheet.appendRow(['type', 'value', 'label', 'icon', 'tone', 'locked', 'created_at', 'created_by', 'active']);
+  }
+  return sheet;
+}
+
+function readAppConfig_() {
+  const sheet = getSpreadsheet_().getSheetByName(SIMAS_CONFIG.appConfigSheet);
+  if (!sheet || sheet.getLastRow() < 2) {
+    return { processStatuses: getDefaultProcessStatuses_() };
+  }
+
+  const rows = sheet.getDataRange().getDisplayValues().slice(1);
+  const statuses = getDefaultProcessStatuses_();
+  rows.forEach(function(row) {
+    const type = cell_(row, 0);
+    const value = cell_(row, 1);
+    const label = cell_(row, 2) || value;
+    const icon = cell_(row, 3) || 'settings';
+    const tone = cell_(row, 4) || 'secondary';
+    const locked = String(cell_(row, 5)).toUpperCase() === 'TRUE';
+    const active = String(cell_(row, 8) || 'TRUE').toUpperCase() !== 'FALSE';
+    if (type !== 'process_status' || !value || !active) return;
+    statuses.push({ value: value, label: label, icon: icon, tone: tone, locked: locked });
+  });
+
+  return { processStatuses: dedupeProcessStatuses_(statuses) };
+}
+
+function dedupeProcessStatuses_(statuses) {
+  const seen = {};
+  return (statuses || []).filter(function(status) {
+    const key = normalizeLookup_(status && status.value);
+    if (!key || seen[key]) return false;
+    seen[key] = true;
+    return true;
+  });
+}
+
+function addProcessStatus_(payload) {
+  payload = payload || {};
+  const label = String(payload.label || payload.value || '').replace(/\s+/g, ' ').trim();
+  if (!label) throw new Error('Nama status proses wajib diisi.');
+
+  const key = normalizeLookup_(label);
+  const existing = readAppConfig_().processStatuses || [];
+  const duplicate = existing.some(function(status) {
+    return normalizeLookup_(status.value) === key;
+  });
+  if (duplicate) throw new Error('Status proses tersebut sudah ada.');
+
+  const now = new Date().toISOString();
+  const sheet = ensureAppConfigSheet_();
+  sheet.appendRow([
+    'process_status',
+    label,
+    label,
+    'settings',
+    'secondary',
+    'FALSE',
+    now,
+    payload.actor || 'Administrator',
+    'TRUE'
+  ]);
+
+  return {
+    saved: true,
+    processStatuses: readAppConfig_().processStatuses
+  };
+}
+
+function removeProcessStatus_(payload) {
+  payload = payload || {};
+  const key = normalizeLookup_(payload.value);
+  if (!key) throw new Error('Status proses tidak ditemukan.');
+
+  const defaults = getDefaultProcessStatuses_();
+  const isDefault = defaults.some(function(status) {
+    return normalizeLookup_(status.value) === key;
+  });
+  if (isDefault) throw new Error('Status bawaan tidak dapat dihapus.');
+
+  const sheet = ensureAppConfigSheet_();
+  const rows = sheet.getDataRange().getDisplayValues();
+  let changed = false;
+  for (let i = 1; i < rows.length; i++) {
+    if (cell_(rows[i], 0) === 'process_status' && normalizeLookup_(cell_(rows[i], 1)) === key) {
+      sheet.getRange(i + 1, 9).setValue('FALSE');
+      changed = true;
+    }
+  }
+
+  return {
+    saved: changed,
+    processStatuses: readAppConfig_().processStatuses
+  };
+}
+
 function getSpreadsheet_() {
-  return SIMAS_CONFIG.spreadsheetId
-    ? SpreadsheetApp.openById(SIMAS_CONFIG.spreadsheetId)
-    : SpreadsheetApp.getActiveSpreadsheet();
+  if (!simasSpreadsheetInstance_) {
+    simasSpreadsheetInstance_ = SIMAS_CONFIG.spreadsheetId
+      ? SpreadsheetApp.openById(SIMAS_CONFIG.spreadsheetId)
+      : SpreadsheetApp.getActiveSpreadsheet();
+  }
+  return simasSpreadsheetInstance_;
 }
 
 function getSheetPayload_(names) {
@@ -1609,28 +2291,36 @@ function getSheetPayload_(names) {
   const aliases = Array.isArray(names) ? names : [names];
   let sheet = null;
   let usedName = '';
+  let emptySheet = null;
 
   for (let i = 0; i < aliases.length; i++) {
-    sheet = spreadsheet.getSheetByName(aliases[i]);
-    if (sheet) {
+    const candidate = spreadsheet.getSheetByName(aliases[i]);
+    if (candidate && candidate.getLastRow() > 1) {
+      sheet = candidate;
       usedName = aliases[i];
       break;
     }
+    if (candidate && !emptySheet) emptySheet = candidate;
   }
 
   if (!sheet) {
     const aliasKeys = aliases.map(normalizeLookup_);
     const allSheets = spreadsheet.getSheets();
-    for (let i = 0; i < allSheets.length; i++) {
-      const sheetName = allSheets[i].getName();
-      if (aliasKeys.indexOf(normalizeLookup_(sheetName)) !== -1) {
-        sheet = allSheets[i];
-        usedName = sheetName;
-        break;
+    for (let aliasIndex = 0; aliasIndex < aliasKeys.length && !sheet; aliasIndex++) {
+      for (let i = 0; i < allSheets.length; i++) {
+        const candidate = allSheets[i];
+        if (normalizeLookup_(candidate.getName()) !== aliasKeys[aliasIndex]) continue;
+        if (candidate.getLastRow() > 1) {
+          sheet = candidate;
+          usedName = candidate.getName();
+          break;
+        }
+        if (!emptySheet) emptySheet = candidate;
       }
     }
   }
 
+  if (!sheet && emptySheet) sheet = emptySheet;
   if (!sheet) return { name: '', rows: [] };
   return sheetToPayload_(sheet, usedName);
 }
@@ -1856,6 +2546,25 @@ function appendWorkflow_(action, payload) {
   ]);
 
   return { saved: true, waktu: now };
+}
+
+function resetWorkflow_(payload) {
+  payload = payload || {};
+  const sheet = ensureWorkflowSheet_();
+  const lastRow = sheet.getLastRow();
+  const lastColumn = Math.max(sheet.getLastColumn(), 8);
+  const removedRows = Math.max(0, lastRow - 1);
+
+  if (removedRows > 0) {
+    sheet.getRange(2, 1, removedRows, lastColumn).clearContent();
+  }
+
+  return {
+    reset: true,
+    removedRows,
+    actor: payload.actor || '',
+    resetAt: new Date().toISOString()
+  };
 }
 
 function readWorkflow_() {

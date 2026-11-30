@@ -1,12 +1,13 @@
 /**
  * SIMAS - Data Loader Module
- * Loads data from a configured Google Spreadsheet, with data.json fallback.
+ * Loads data from a configured Google Spreadsheet, with data/data.json fallback.
  * Local workflow changes are preserved and merged into fresh spreadsheet rows.
  */
 const DataLoader = {
   STORAGE_KEY: "simas_data",
   WORKFLOW_KEY: "simas_workflow_overrides",
   SOURCE_META_KEY: "simas_source_meta",
+  PROCESS_STATUS_KEY: "teman_srikandi_process_statuses",
 
   data: null,
   sourceMeta: {
@@ -39,7 +40,7 @@ const DataLoader = {
       sourceMeta = {
         source: "Cache browser",
         loadedAt: new Date().toISOString(),
-        error: "data.json tidak bisa dimuat"
+        error: "data/data.json tidak bisa dimuat"
       };
     }
 
@@ -74,12 +75,29 @@ const DataLoader = {
     this.data = merged;
     this.sourceMeta = sourceMeta;
     this.saveData(merged);
-    localStorage.setItem(this.SOURCE_META_KEY, JSON.stringify(sourceMeta));
+    this.writeJson(this.SOURCE_META_KEY, sourceMeta);
     return merged;
   },
 
   async refreshFromSource() {
     return this.loadData({ forceRefresh: true });
+  },
+
+  clearWorkflowCache() {
+    localStorage.removeItem(this.WORKFLOW_KEY);
+    localStorage.removeItem(this.STORAGE_KEY);
+  },
+
+  async resetWorkflowToSrikandi(actor = "Administrator") {
+    let remoteResult = { reset: false, localOnly: true };
+
+    if (this.isAppsScriptEnabled()) {
+      remoteResult = await AppScriptClient.resetWorkflow(actor);
+    }
+
+    this.clearWorkflowCache();
+    const dataset = await this.refreshFromSource();
+    return { remote: remoteResult, dataset };
   },
 
   isAppsScriptEnabled() {
@@ -104,8 +122,10 @@ const DataLoader = {
 
     this.data = merged;
     this.sourceMeta = sourceMeta;
-    this.saveData(merged);
-    localStorage.setItem(this.SOURCE_META_KEY, JSON.stringify(sourceMeta));
+    this.syncStoredProcessStatuses(response?.config?.processStatuses || merged.config?.processStatuses || []);
+    // The server owns workflow in this mode; avoid serializing it twice.
+    this.cacheData(merged);
+    this.writeJson(this.SOURCE_META_KEY, sourceMeta);
     return merged;
   },
 
@@ -125,6 +145,7 @@ const DataLoader = {
       koordinasiMasuk,
       staff,
       admin: response.admin || { id: "admin", nama: "Administrator", password: "" },
+      config: response.config || {},
       meta: response.meta || {
         generatedAt: new Date().toISOString(),
         source: "google-apps-script",
@@ -172,9 +193,20 @@ const DataLoader = {
   },
 
   async fetchJsonData() {
-    const res = await fetch("data.json", { cache: "no-store" });
-    if (!res.ok) throw new Error(`data.json HTTP ${res.status}`);
-    return res.json();
+    const candidates = ["data/data.json", "data/data.example.json"];
+    let lastError = null;
+
+    for (const path of candidates) {
+      try {
+        const res = await fetch(path, { cache: "no-store" });
+        if (!res.ok) throw new Error(`${path} HTTP ${res.status}`);
+        return await res.json();
+      } catch (error) {
+        lastError = error;
+      }
+    }
+
+    throw lastError || new Error("Data fallback lokal tidak tersedia.");
   },
 
   async fetchSpreadsheetData(config, fallbackData) {
@@ -388,28 +420,14 @@ const DataLoader = {
         "histori naskah naskah masuk tanggal",
         "histori_naskah.naskah_masuk.tanggal"
       ]);
-      const nomorNaskahText = this.headerCell(row, prepared.headers, -1, [
-        "nomor naskah",
-        "nomor_naskah",
-        "no naskah",
-        "nomor surat",
-        "nomor_surat",
-        "no surat",
-        "naskah masuk nomor",
-        "naskah_masuk.nomor",
-        "tindak lanjut naskah masuk nomor",
-        "tindak_lanjut.naskah_masuk.nomor",
-        "histori naskah naskah masuk nomor",
-        "histori_naskah.naskah_masuk.nomor",
-        "nomor"
-      ]);
+      const nomorSurat = this.nomorSuratFromRow(row, prepared.headers);
       const uraianText = this.headerCell(row, prepared.headers, 3, [
         "uraian informasi",
         "uraian",
         "informasi",
         "ringkasan"
       ]);
-      const [parsedTanggalNaskah, parsedNomorNaskah] = this.parseTanggalNaskah(tanggalNaskahText);
+      const [parsedTanggalNaskah] = this.parseTanggalNaskah(tanggalNaskahText);
       let [dariLengkap, perihal, namaPengirim, institusi, jabatanPengirim] = this.parseUraianInformasi(uraianText);
       const dariHeader = this.headerCell(row, prepared.headers, -1, [
         "dari",
@@ -440,6 +458,41 @@ const DataLoader = {
         "tindak lanjut naskah masuk jabatan pengirim",
         "tindak_lanjut.naskah_masuk.jabatan_pengirim"
       ]);
+      const namaPengirimHeader = this.headerCellExact(row, prepared.headers, [
+        "nama pengirim",
+        "nama_pengirim",
+        "naskah masuk nama pengirim",
+        "naskah_masuk.nama_pengirim",
+        "tindak lanjut naskah masuk nama pengirim",
+        "tindak_lanjut.naskah_masuk.nama_pengirim",
+        "histori naskah naskah masuk nama pengirim",
+        "histori_naskah.naskah_masuk.nama_pengirim"
+      ]);
+      const instansiHeader = this.headerCellExact(row, prepared.headers, [
+        "instansi pengirim",
+        "instansi_pengirim",
+        "asal kampus",
+        "kampus",
+        "nama instansi",
+        "naskah masuk instansi pengirim",
+        "naskah_masuk.instansi_pengirim",
+        "tindak lanjut naskah masuk instansi pengirim",
+        "tindak_lanjut.naskah_masuk.instansi_pengirim",
+        "histori naskah naskah masuk instansi pengirim",
+        "histori_naskah.naskah_masuk.instansi_pengirim"
+      ]);
+      const jabatanExactHeader = this.headerCellExact(row, prepared.headers, [
+        "jabatan pengirim",
+        "jabatan_pengirim",
+        "pengirim jabatan",
+        "pengirim_jabatan",
+        "naskah masuk jabatan pengirim",
+        "naskah_masuk.jabatan_pengirim",
+        "tindak lanjut naskah masuk jabatan pengirim",
+        "tindak_lanjut.naskah_masuk.jabatan_pengirim",
+        "histori naskah naskah masuk jabatan pengirim",
+        "histori_naskah.naskah_masuk.jabatan_pengirim"
+      ]);
       const perihalHeader = this.headerCell(row, prepared.headers, -1, [
         "perihal",
         "hal",
@@ -466,22 +519,28 @@ const DataLoader = {
         "tindak lanjut"
       ]) || "BELUM";
 
+      if (!namaPengirim && namaPengirimHeader) namaPengirim = namaPengirimHeader;
+      if (!institusi && instansiHeader) institusi = instansiHeader;
+      if (!jabatanPengirim && jabatanExactHeader) jabatanPengirim = jabatanExactHeader;
       if (!dariLengkap && dariHeader) {
         dariLengkap = dariHeader;
         const parts = dariHeader.split(" - ");
-        namaPengirim = (parts[0] || "").trim();
-        institusi = (parts[parts.length - 1] || "").trim();
-        if (parts.length > 2) jabatanPengirim = parts.slice(1, -1).join(" - ").trim();
+        if (!namaPengirim) namaPengirim = (parts[0] || "").trim();
+        if (!institusi && parts.length > 1) institusi = (parts[parts.length - 1] || "").trim();
+        if (!jabatanPengirim && parts.length > 2) jabatanPengirim = parts.slice(1, -1).join(" - ").trim();
       }
       if (!jabatanPengirim && jabatanHeader) jabatanPengirim = jabatanHeader;
+      if (!dariLengkap) dariLengkap = [namaPengirim, jabatanPengirim, institusi].filter(Boolean).join(" - ");
 
-      if (!perihal && perihalHeader) perihal = perihalHeader;
-      if (!perihal && uraianText) perihal = uraianText.slice(0, 140);
+      const titleContext = { no, noRaw, idRaw, naskahMasukId, nomorSurat, nomorNaskah: nomorSurat };
+      perihal = this.cleanNaskahText(perihal, titleContext);
+      if (!perihal && perihalHeader) perihal = this.cleanNaskahText(perihalHeader, titleContext);
+      if (!perihal && uraianText) perihal = this.cleanNaskahText(uraianText.slice(0, 140), titleContext);
 
       const tanggalNaskah = parsedTanggalNaskah ||
         this.parseTanggalDisposisi(tanggalNaskahText) ||
         this.normalizeDate(tanggalNaskahText);
-      const nomorNaskah = nomorNaskahText || parsedNomorNaskah;
+      const nomorNaskah = nomorSurat;
       const tanggalDiterima = this.parseTanggalDisposisi(this.headerCell(row, prepared.headers, -1, [
         "tanggal diterima",
         "tanggal_diterima",
@@ -514,6 +573,38 @@ const DataLoader = {
         "tanggal update",
         "diupdate pada"
       ]);
+      const disposisiRaw = this.headerCellExact(row, prepared.headers, [
+        "disposisi",
+        "tindak lanjut disposisi",
+        "tindak_lanjut.disposisi"
+      ]);
+      const recipientDetails = this.parseSrikandiDisposisi(disposisiRaw);
+      const statusBaca = this.headerCellExact(row, prepared.headers, [
+        "status baca",
+        "status_baca",
+        "baca",
+        "is read",
+        "is_read",
+        "read status",
+        "read_status",
+        "kepada status baca",
+        "kepada_status_baca",
+        "tindak lanjut status baca",
+        "tindak_lanjut.status_baca",
+        "tindak lanjut is read",
+        "tindak_lanjut.is_read"
+      ]) || disposisiRaw;
+      const statusProses = this.headerCellExact(row, prepared.headers, [
+        "status proses",
+        "status_proses",
+        "proses whatsapp",
+        "status whatsapp",
+        "whatsapp status",
+        "status wa",
+        "wa status",
+        "status tindak lanjut whatsapp",
+        "tindak_lanjut.status_proses"
+      ]);
 
       return {
         id: `SM-${this.safeId(idRaw || no)}`,
@@ -525,6 +616,7 @@ const DataLoader = {
         batasWaktu: this.parseBatasWaktu(tanggalDisposisiText),
         tanggalNaskah,
         nomorNaskah,
+        nomorSurat,
         dariLengkap,
         perihal,
         namaPengirim,
@@ -536,7 +628,9 @@ const DataLoader = {
         instruksi: this.headerCell(row, prepared.headers, 4, ["instruksi", "disposisi", "isi disposisi", "catatan disposisi"]),
         instruksiTambahan: this.headerCell(row, prepared.headers, 5, ["instruksi tambahan", "catatan tambahan", "keterangan"]),
         statusTindakLanjut,
-        statusBaca: this.headerCell(row, prepared.headers, 7, ["status baca", "baca"]) || "BELUM",
+        statusBaca,
+        statusProses,
+        recipientDetails,
         link: this.externalLinkCell(row, prepared.headers, 8, ["link", "url", "tautan", "link naskah", "url naskah", "file"]),
         statusWorkflow: statusTindakLanjut.toUpperCase() === "SUDAH" ? "Selesai" : "Baru",
         assignedTo: "",
@@ -631,6 +725,31 @@ const DataLoader = {
         "naskah masuk tanggal",
         "naskah_masuk.tanggal"
       ]);
+      const tanggalDisposisiText = this.headerCell(row, prepared.headers, -1, [
+        "tanggal disposisi",
+        "tanggal_disposisi",
+        "tgl disposisi",
+        "histori naskah tanggal disposisi",
+        "histori_naskah.tanggal_disposisi",
+        "naskah masuk tanggal disposisi",
+        "naskah_masuk.tanggal_disposisi",
+        "tindak lanjut created at",
+        "tindak_lanjut.created_at",
+        "created at",
+        "created_at"
+      ]);
+      let tanggalDisposisiValue = this.parseTanggalDisposisi(tanggalDisposisiText) || tanggalDisposisiText;
+      let tanggalKoordinasiValue = this.parseTanggalDisposisi(tanggalKoordinasiText) || tanggalKoordinasiText;
+      let tanggalDisposisiRaw = tanggalDisposisiText;
+      let tanggalKoordinasiRaw = tanggalKoordinasiText;
+      const tanggalDisposisiKey = this.parseTanggalDisposisi(tanggalDisposisiValue);
+      const tanggalKoordinasiKey = this.parseTanggalDisposisi(tanggalKoordinasiValue);
+
+  // rapikan urutannya di sini.
+      if (tanggalDisposisiKey && tanggalKoordinasiKey && tanggalKoordinasiKey < tanggalDisposisiKey) {
+        [tanggalDisposisiValue, tanggalKoordinasiValue] = [tanggalKoordinasiValue, tanggalDisposisiValue];
+        [tanggalDisposisiRaw, tanggalKoordinasiRaw] = [tanggalKoordinasiRaw, tanggalDisposisiRaw];
+      }
       const tanggalDilihatText = this.headerCell(row, prepared.headers, -1, [
         "tanggal dilihat",
         "tgl dilihat",
@@ -680,36 +799,51 @@ const DataLoader = {
         "kepada status baca",
         "kepada_status_baca",
         "status baca",
-        "status_baca"
+        "status_baca",
+        "is read",
+        "is_read"
       ]);
+      const statusProses = this.headerCellExact(row, prepared.headers, [
+        "status proses",
+        "status_proses",
+        "proses whatsapp",
+        "status whatsapp",
+        "whatsapp status",
+        "status wa",
+        "wa status",
+        "kepada status proses",
+        "kepada_status_proses"
+      ]);
+      const nomorSurat = this.nomorSuratFromRow(row, prepared.headers);
+      const perihalHeader = this.headerCell(row, prepared.headers, -1, [
+        "perihal",
+        "hal",
+        "subjek",
+        "subject",
+        "naskah masuk hal",
+        "naskah_masuk.hal",
+        "naskah masuk ringkasan",
+        "naskah_masuk.ringkasan",
+        "histori naskah naskah masuk hal",
+        "histori_naskah.naskah_masuk.hal"
+      ]);
+      const perihal = this.cleanNaskahText(perihalHeader, {
+        no,
+        noRaw,
+        idRaw,
+        naskahMasukId,
+        nomorSurat,
+        nomorNaskah: nomorSurat
+      });
 
       return {
         id: `LK-${this.safeId(idRaw || no)}`,
         naskahMasukId,
         no,
         dari,
-        nomorNaskah: this.headerCell(row, prepared.headers, -1, [
-          "nomor naskah",
-          "no naskah",
-          "nomor surat",
-          "no surat",
-          "naskah masuk nomor",
-          "naskah_masuk.nomor",
-          "histori naskah naskah masuk nomor",
-          "histori_naskah.naskah_masuk.nomor"
-        ]),
-        perihal: this.headerCell(row, prepared.headers, -1, [
-          "perihal",
-          "hal",
-          "subjek",
-          "subject",
-          "naskah masuk hal",
-          "naskah_masuk.hal",
-          "naskah masuk ringkasan",
-          "naskah_masuk.ringkasan",
-          "histori naskah naskah masuk hal",
-          "histori_naskah.naskah_masuk.hal"
-        ]),
+        nomorNaskah: nomorSurat,
+        nomorSurat,
+        perihal,
         asalKampus,
         namaPengirim,
         jabatanPengirim,
@@ -717,13 +851,22 @@ const DataLoader = {
         staffNames,
         recipientDetails: recipientItems,
         jenis: this.headerCell(row, prepared.headers, -1, ["jenis log", "jenis_log", "jenis", "tipe", "jenis koordinasi"]),
+        kepadaStatus: disposisiStatuses || statusExact,
         status: disposisiStatuses || statusExact || this.headerCell(row, prepared.headers, -1, ["kepada status", "kepada_status", "status staff", "status_staff", "status berkas"]) || "Koordinasi",
+        statusProses,
         statusBaca: statusBacaExact ||
-          recipientItems.map((item) => item.is_read === true ? "Sudah dibaca" : item.is_read === false ? "Belum dibaca" : "").filter(Boolean).join(", "),
+          recipientItems.map((item) => {
+            const readState = this.getReadState(item.is_read);
+            if (readState === true) return "Sudah dibaca";
+            if (readState === false) return "Belum dibaca";
+            return "";
+          }).filter(Boolean).join(", "),
         pesan: this.headerCell(row, prepared.headers, -1, ["catatan koordinasi", "catatan_koordinasi", "pesan", "catatan", "keterangan", "histori naskah pesan", "histori_naskah.pesan"]),
         lampiran: this.headerCell(row, prepared.headers, -1, ["lampiran", "file", "naskah masuk file", "naskah_masuk.file", "naskah masuk file path", "naskah_masuk.file_path"]),
-        tanggalKoordinasi: this.parseTanggalDisposisi(tanggalKoordinasiText) || tanggalKoordinasiText,
-        tanggalKoordinasiRaw: tanggalKoordinasiText,
+        tanggalDisposisi: tanggalDisposisiValue,
+        tanggalDisposisiRaw,
+        tanggalKoordinasi: tanggalKoordinasiValue,
+        tanggalKoordinasiRaw,
         tanggalDilihat: this.parseTanggalDisposisi(tanggalDilihatText) || tanggalDilihatText,
         tanggalDilihatRaw: tanggalDilihatText,
         batasWaktu: this.headerCell(row, prepared.headers, -1, ["batas waktu", "deadline"]),
@@ -747,7 +890,9 @@ const DataLoader = {
           jabatan_nama: item.jabatan_nama || item.jabatan || "",
           organisasi_nama: item.organisasi_nama || "",
           status: item.status || "",
+          status_proses: item.status_proses || item.statusProses || item.process_status || item.processStatus || item.status_whatsapp || item.statusWhatsapp || "",
           is_read: item.is_read,
+          read_at: item.read_at || item.readAt || item.seen_at || item.seenAt || item.tanggal_dilihat || item.tanggalDilihat || "",
           tanggal_selesai: item.tanggal_selesai || "",
           created_at: item.created_at || "",
           updated_at: item.updated_at || ""
@@ -764,13 +909,201 @@ const DataLoader = {
       .filter(Boolean)
       .map((line) => {
         const parts = line.split(/\s+-\s+/).map((part) => part.trim()).filter(Boolean);
+        const lastPart = parts[parts.length - 1] || "";
+        const hasStatus = parts.length > 2 && this.looksLikeRecipientStatus(lastPart);
         return {
           nama: parts[0] || "",
           jabatan: parts[1] || "",
-          organisasi_nama: parts.slice(2).join(" - ")
+          status: hasStatus ? lastPart : "",
+          organisasi_nama: parts.slice(2, hasStatus ? -1 : undefined).join(" - ")
         };
       })
       .filter((item) => item.nama);
+  },
+
+  splitCellList(value) {
+    if (Array.isArray(value)) {
+      return value.flatMap((item) => this.splitCellList(item));
+    }
+    return String(value || "")
+      .split(/\n+|;\s*|\|\s*|,\s*/)
+      .map((part) => part.trim())
+      .filter(Boolean);
+  },
+
+  looksLikeRecipientStatus(value) {
+    const normalized = this.normalizeLookup(value);
+    if (!normalized) return false;
+    return [
+      "selesai",
+      "belum",
+      "proses",
+      "pending",
+      "dibaca",
+      "baca",
+      "koordinasi",
+      "ditugaskan",
+      "dikembalikan",
+      "sudah",
+      "tindak lanjut"
+    ].some((keyword) => normalized.includes(keyword));
+  },
+
+  normalizeRecipientStatusLabel(value) {
+    const raw = String(value || "").trim();
+    const normalized = this.normalizeLookup(raw);
+    if (!normalized) return "";
+    if (normalized.includes("belum") && normalized.includes("selesai")) return "Belum Selesai";
+    if (normalized.includes("sudah") && normalized.includes("selesai")) return "Selesai";
+    if (normalized === "sudah") return "Selesai";
+    if (normalized === "belum") return "Belum Selesai";
+    if (normalized.includes("pending")) return "Pending";
+    if (normalized.includes("proses")) return "Sedang Diproses";
+    if (normalized.includes("ditugaskan")) return "Tugas Baru";
+    return raw.replace(/\s+/g, " ").replace(/\b\w/g, (char) => char.toUpperCase());
+  },
+
+  getLogRecipientStatuses(log = {}) {
+    const recipients = [];
+    const dariKey = this.normalizeLookup(log.dari);
+    const pushRecipient = (name, status = "", jabatan = "", organisasi = "", detail = {}) => {
+      const cleanName = String(name || "").trim();
+      const nameKey = this.normalizeLookup(cleanName);
+      if (!nameKey || (dariKey && nameKey === dariKey)) return;
+
+      const cleanStatus = this.normalizeRecipientStatusLabel(status);
+      const existing = recipients.find((item) => this.normalizeLookup(item.nama) === nameKey);
+      if (existing) {
+        if (!existing.status && cleanStatus) existing.status = cleanStatus;
+        if (!existing.jabatan && jabatan) existing.jabatan = String(jabatan).trim();
+        if (!existing.organisasi_nama && organisasi) existing.organisasi_nama = String(organisasi).trim();
+        if (!existing.tanggalSelesai && detail.tanggalSelesai) existing.tanggalSelesai = String(detail.tanggalSelesai).trim();
+        if (!existing.tanggalDibaca && detail.tanggalDibaca) existing.tanggalDibaca = String(detail.tanggalDibaca).trim();
+        if (!existing.updatedAt && detail.updatedAt) existing.updatedAt = String(detail.updatedAt).trim();
+        if (!existing.statusProses && detail.statusProses) existing.statusProses = String(detail.statusProses).trim();
+        if (existing.isRead === undefined && detail.isRead !== undefined) existing.isRead = detail.isRead;
+        return;
+      }
+
+      recipients.push({
+        nama: cleanName,
+        status: cleanStatus,
+        jabatan: String(jabatan || "").trim(),
+        organisasi_nama: String(organisasi || "").trim(),
+        tanggalSelesai: String(detail.tanggalSelesai || "").trim(),
+        tanggalDibaca: String(detail.tanggalDibaca || "").trim(),
+        updatedAt: String(detail.updatedAt || "").trim(),
+        statusProses: String(detail.statusProses || "").trim(),
+        isRead: detail.isRead
+      });
+    };
+
+    (log.recipientDetails || []).forEach((item) => {
+      pushRecipient(
+        item.user_nama || item.nama,
+        item.status,
+        item.jabatan_nama || item.jabatan,
+        item.organisasi_nama,
+        {
+          tanggalSelesai: item.tanggal_selesai || item.tanggalSelesai || "",
+          tanggalDibaca: item.read_at || item.readAt || item.seen_at || item.seenAt || item.tanggal_dilihat || item.tanggalDilihat || "",
+          updatedAt: item.updated_at || item.updatedAt || "",
+          statusProses: item.status_proses || item.statusProses || item.process_status || item.processStatus || item.status_whatsapp || item.statusWhatsapp || "",
+          isRead: item.is_read ?? item.isRead
+        }
+      );
+    });
+
+    this.parseKepadaRecipients(log.kepada).forEach((item) => {
+      pushRecipient(item.nama, item.status, item.jabatan, item.organisasi_nama);
+    });
+
+    const statusParts = this.splitCellList(log.kepadaStatus || log.kepada_status || log.status);
+    (log.staffNames || []).forEach((name, index) => {
+      pushRecipient(name, statusParts[index] || (statusParts.length === 1 ? statusParts[0] : ""));
+    });
+
+    if (!recipients.length && log.kepada) {
+      this.splitCellList(log.kepada).forEach((name, index) => {
+        pushRecipient(name, statusParts[index] || (statusParts.length === 1 ? statusParts[0] : ""));
+      });
+    }
+
+    return recipients.map((item) => ({
+      ...item,
+      status: item.status || this.normalizeRecipientStatusLabel(log.status) || "Koordinasi"
+    }));
+  },
+
+  getLogStatusLabels(log = {}) {
+    const recipientStatuses = this.getLogRecipientStatuses(log).map((item) => item.status).filter(Boolean);
+    const directStatuses = this.splitCellList(log.kepadaStatus || log.logStatus || log.status)
+      .map((status) => this.normalizeRecipientStatusLabel(status))
+      .filter(Boolean);
+    return Array.from(new Set([...recipientStatuses, ...directStatuses]));
+  },
+
+  getLogCompletionState(log = {}) {
+    const labels = this.getLogStatusLabels(log)
+      .map((status) => String(status || "").trim())
+      .filter(Boolean);
+    const keys = labels.map((status) => this.normalizeLookup(status));
+    const hasFinished = labels.some((status) => this.isFinishedStatus(status));
+    const hasPending = keys.some((key) => key.includes("pending"));
+    const hasProcess = keys.some((key) => (
+      key.includes("proses") ||
+      key.includes("diproses") ||
+      key.includes("ditelaah") ||
+      key.includes("menunggu") ||
+      key.includes("penerbitan") ||
+      key.includes("visitasi") ||
+      key.includes("bap")
+    ));
+    const hasUnfinished = keys.some((key) => (
+      key.includes("belum selesai") ||
+      key.includes("belum dikerjakan") ||
+      key.includes("belum diterima")
+    ));
+
+    if (hasFinished) return { key: "done", label: "Selesai" };
+    if (hasPending) return { key: "pending", label: "Pending" };
+    if (hasProcess) return { key: "process", label: "Sedang Diproses" };
+    if (hasUnfinished) return { key: "todo", label: "Belum Selesai" };
+    return { key: "unknown", label: "Belum Selesai" };
+  },
+
+  getLogWorkflowStatus(log = {}) {
+    return this.getLogCompletionState(log).label;
+  },
+
+  getLogCompletionStats(logs = this.getLogKoordinasi()) {
+    const stats = {
+      total: logs.length,
+      selesai: 0,
+      belumSelesai: 0,
+      pending: 0,
+      proses: 0,
+      unknown: 0,
+      known: 0
+    };
+
+    logs.forEach((log) => {
+      const state = this.getLogCompletionState(log);
+      if (state.key === "done") stats.selesai += 1;
+      else if (state.key === "pending") {
+        stats.pending += 1;
+        stats.belumSelesai += 1;
+      } else if (state.key === "process") {
+        stats.proses += 1;
+        stats.belumSelesai += 1;
+      } else {
+        stats.belumSelesai += 1;
+        if (state.key === "unknown") stats.unknown += 1;
+      }
+      if (state.key !== "unknown") stats.known += 1;
+    });
+
+    return stats;
   },
 
   rowsToKoordinasiMasuk(rows) {
@@ -847,6 +1180,41 @@ const DataLoader = {
         "histori naskah naskah masuk jabatan pengirim",
         "histori_naskah.naskah_masuk.jabatan_pengirim"
       ]);
+      const namaPengirimHeader = this.headerCellExact(row, prepared.headers, [
+        "nama pengirim",
+        "nama_pengirim",
+        "naskah masuk nama pengirim",
+        "naskah_masuk.nama_pengirim",
+        "tindak lanjut naskah masuk nama pengirim",
+        "tindak_lanjut.naskah_masuk.nama_pengirim",
+        "histori naskah naskah masuk nama pengirim",
+        "histori_naskah.naskah_masuk.nama_pengirim"
+      ]);
+      const instansiHeader = this.headerCellExact(row, prepared.headers, [
+        "instansi pengirim",
+        "instansi_pengirim",
+        "asal kampus",
+        "kampus",
+        "nama instansi",
+        "naskah masuk instansi pengirim",
+        "naskah_masuk.instansi_pengirim",
+        "tindak lanjut naskah masuk instansi pengirim",
+        "tindak_lanjut.naskah_masuk.instansi_pengirim",
+        "histori naskah naskah masuk instansi pengirim",
+        "histori_naskah.naskah_masuk.instansi_pengirim"
+      ]);
+      const jabatanExactHeader = this.headerCellExact(row, prepared.headers, [
+        "jabatan pengirim",
+        "jabatan_pengirim",
+        "pengirim jabatan",
+        "pengirim_jabatan",
+        "naskah masuk jabatan pengirim",
+        "naskah_masuk.jabatan_pengirim",
+        "tindak lanjut naskah masuk jabatan pengirim",
+        "tindak_lanjut.naskah_masuk.jabatan_pengirim",
+        "histori naskah naskah masuk jabatan pengirim",
+        "histori_naskah.naskah_masuk.jabatan_pengirim"
+      ]);
       const kepada = this.headerCellExact(row, prepared.headers, ["kepada nama", "kepada_nama", "kepada"]) ||
         this.headerCell(row, prepared.headers, -1, [
           "kepada nama",
@@ -878,20 +1246,8 @@ const DataLoader = {
         "histori naskah naskah masuk hal",
         "histori_naskah.naskah_masuk.hal"
       ]);
-      const nomorNaskah = this.headerCell(row, prepared.headers, -1, [
-        "nomor naskah",
-        "nomor_naskah",
-        "no naskah",
-        "nomor surat",
-        "nomor_surat",
-        "no surat",
-        "naskah masuk nomor",
-        "naskah_masuk.nomor",
-        "tindak lanjut naskah masuk nomor",
-        "tindak_lanjut.naskah_masuk.nomor",
-        "histori naskah naskah masuk nomor",
-        "histori_naskah.naskah_masuk.nomor"
-      ]);
+      const nomorSurat = this.nomorSuratFromRow(row, prepared.headers);
+      const nomorNaskah = nomorSurat;
       const statusTindakLanjut = this.headerCell(row, prepared.headers, fallback(5), [
         "status tindak lanjut",
         "status_tindak_lanjut",
@@ -924,26 +1280,65 @@ const DataLoader = {
         "tindak lanjut naskah masuk tanggal",
         "tindak_lanjut.naskah_masuk.tanggal",
         "histori naskah naskah masuk tanggal",
-        "histori_naskah.naskah_masuk.tanggal"
+          "histori_naskah.naskah_masuk.tanggal"
       ]);
 
+      if (!namaPengirim && namaPengirimHeader) namaPengirim = namaPengirimHeader;
+      if (!institusi && instansiHeader) institusi = instansiHeader;
+      if (!jabatanPengirim && jabatanExactHeader) jabatanPengirim = jabatanExactHeader;
       if (!dariLengkap && dariHeader) {
         dariLengkap = dariHeader;
         const parts = dariHeader.split(" - ");
-        namaPengirim = (parts[0] || "").trim();
-        institusi = (parts[parts.length - 1] || "").trim();
-        if (parts.length > 2) jabatanPengirim = parts.slice(1, -1).join(" - ").trim();
+        if (!namaPengirim) namaPengirim = (parts[0] || "").trim();
+        if (!institusi && parts.length > 1) institusi = (parts[parts.length - 1] || "").trim();
+        if (!jabatanPengirim && parts.length > 2) jabatanPengirim = parts.slice(1, -1).join(" - ").trim();
       }
       if (!jabatanPengirim && jabatanHeader) jabatanPengirim = jabatanHeader;
+      if (!dariLengkap) dariLengkap = [namaPengirim, jabatanPengirim, institusi].filter(Boolean).join(" - ");
 
-      if (!perihal && perihalHeader) perihal = perihalHeader;
-      if (!perihal && uraianText) perihal = uraianText.slice(0, 140);
+      const titleContext = { no, noRaw, idRaw, naskahMasukId, nomorSurat, nomorNaskah };
+      perihal = this.cleanNaskahText(perihal, titleContext);
+      if (!perihal && perihalHeader) perihal = this.cleanNaskahText(perihalHeader, titleContext);
+      if (!perihal && uraianText) perihal = this.cleanNaskahText(uraianText.slice(0, 140), titleContext);
+      const disposisiRaw = this.headerCellExact(row, prepared.headers, [
+        "disposisi",
+        "tindak lanjut disposisi",
+        "tindak_lanjut.disposisi"
+      ]);
+      const recipientDetails = this.parseSrikandiDisposisi(disposisiRaw);
+      const statusBaca = this.headerCellExact(row, prepared.headers, [
+        "status baca",
+        "status_baca",
+        "baca",
+        "is read",
+        "is_read",
+        "read status",
+        "read_status",
+        "kepada status baca",
+        "kepada_status_baca",
+        "tindak lanjut status baca",
+        "tindak_lanjut.status_baca",
+        "tindak lanjut is read",
+        "tindak_lanjut.is_read"
+      ]) || disposisiRaw;
+      const statusProses = this.headerCellExact(row, prepared.headers, [
+        "status proses",
+        "status_proses",
+        "proses whatsapp",
+        "status whatsapp",
+        "whatsapp status",
+        "status wa",
+        "wa status",
+        "status tindak lanjut whatsapp",
+        "tindak_lanjut.status_proses"
+      ]);
 
       return {
         id: `KM-${this.safeId(idRaw || no)}`,
         naskahMasukId,
         no,
         nomorNaskah,
+        nomorSurat,
         tanggalKoordinasi: this.parseTanggalDisposisi(tanggalKoordinasiText) || this.normalizeDate(tanggalKoordinasiText),
         tanggalNaskah: this.parseTanggalDisposisi(tanggalNaskahText) || this.normalizeDate(tanggalNaskahText),
         dariLengkap,
@@ -954,7 +1349,9 @@ const DataLoader = {
         asalSurat: [namaPengirim, jabatanPengirim, institusi].filter(Boolean).join(" - "),
         instruksi: this.headerCell(row, prepared.headers, fallback(4), ["instruksi", "koordinasi", "pesan", "catatan", "catatan koordinasi", "catatan_koordinasi"]),
         statusTindakLanjut,
-        statusBaca: this.headerCell(row, prepared.headers, fallback(6), ["status baca", "status_baca", "baca", "kepada status baca", "kepada_status_baca", "is read", "is_read"]) || "BELUM",
+        statusBaca,
+        statusProses,
+        recipientDetails,
         link: this.externalLinkCell(row, prepared.headers, fallback(7), ["link", "url", "tautan", "link naskah", "url naskah", "file"]),
         statusWorkflow: statusTindakLanjut.toUpperCase() === "SUDAH" ? "Selesai" : "Baru",
         assignedTo: "",
@@ -1040,12 +1437,12 @@ const DataLoader = {
       pushRecipient(item.user_nama || item.nama, item.jabatan_nama || item.jabatan);
     });
 
+    if (parsedRecipients.length) {
+      parsedRecipients.forEach((item) => pushRecipient(item.nama, item.jabatan));
+    }
+
     if (!recipients.length) {
-      if (parsedRecipients.length) {
-        parsedRecipients.forEach((item) => pushRecipient(item.nama, item.jabatan));
-      } else {
-        (log.staffNames || []).forEach((name) => pushRecipient(name));
-      }
+      (log.staffNames || []).forEach((name) => pushRecipient(name));
     }
 
     return recipients;
@@ -1108,30 +1505,28 @@ const DataLoader = {
       const assignment = {
         staffId,
         assignedDate: log.tanggalKoordinasi || "",
-        staffNames: log.staffNames || []
+        staffNames: log.staffNames || [],
+        statusWorkflow: this.getLogWorkflowStatus(log)
       };
-      const nomorKey = this.normalizeLookup(log.nomorNaskah);
-      const perihalKey = this.normalizeLookup(log.perihal);
+      const nomorKey = this.normalizeLookup(this.cleanNomorIdentity(log.nomorNaskah, log));
+      const perihalKey = this.normalizeLookup(this.cleanNaskahText(log.perihal, log));
 
       if (nomorKey && !byNomor.has(nomorKey)) byNomor.set(nomorKey, assignment);
       if (perihalKey && !byPerihal.has(perihalKey)) byPerihal.set(perihalKey, assignment);
     });
 
     return suratMasuk.map((surat) => {
-      if (surat.assignedTo) return surat;
-
-      const nomorKey = this.normalizeLookup(surat.nomorNaskah);
-      const perihalKey = this.normalizeLookup(surat.perihal);
+      const nomorKey = this.normalizeLookup(this.cleanNomorIdentity(surat.nomorNaskah, surat));
+      const perihalKey = this.normalizeLookup(this.cleanNaskahText(surat.perihal, surat));
       const assignment = (nomorKey && byNomor.get(nomorKey)) || (perihalKey && byPerihal.get(perihalKey));
       if (!assignment) return surat;
 
-      const statusWorkflow = surat.statusWorkflow === "Selesai" ? "Selesai" : "Ditugaskan";
       return {
         ...surat,
         assignedTo: assignment.staffId,
         assignedDate: assignment.assignedDate,
         assignmentSource: "spreadsheet",
-        statusWorkflow
+        statusWorkflow: assignment.statusWorkflow || "Belum Selesai"
       };
     });
   },
@@ -1192,7 +1587,7 @@ const DataLoader = {
     if (!Array.isArray(headers) || !headers.length) return -1;
     const normalizedCandidates = candidates.map((candidate) => this.normalizeHeader(candidate)).filter(Boolean);
     return headers.findIndex((header) => (
-      header && normalizedCandidates.some((candidate) => header === candidate || header.includes(candidate) || candidate.includes(header))
+      header && normalizedCandidates.some((candidate) => header === candidate || header.includes(candidate))
     ));
   },
 
@@ -1211,6 +1606,83 @@ const DataLoader = {
   headerCellExact(row, headers, candidates = []) {
     const index = this.findExactHeaderIndex(headers, candidates);
     return index >= 0 ? this.cell(row, index) : "";
+  },
+
+  cleanNomorSurat(value) {
+    const text = String(value ?? "").trim();
+    if (!text || text === "-") return "";
+    if (/^(null|undefined)$/i.test(text)) return "";
+    return text;
+  },
+
+  cleanNomorIdentity(value, item = {}) {
+    const text = this.cleanNomorSurat(value);
+    if (!text) return "";
+    const rowNo = String(item.no ?? "").trim();
+    if (/^\d+(?:\.0+)?$/.test(text) && rowNo && Number(text) === Number(rowNo)) return "";
+    return text;
+  },
+
+  cleanNaskahText(value, context = {}) {
+    const text = String(value ?? "").replace(/\s+/g, " ").trim();
+    if (!text || text === "-") return "";
+    if (/^(null|undefined)$/i.test(text)) return "";
+
+    const normalized = this.normalizeLookup(text);
+    const rowNo = String(context.no ?? "").trim();
+    const blocked = [
+      rowNo,
+      context.noRaw,
+      context.idRaw,
+      context.naskahMasukId,
+      context.nomorSurat,
+      context.nomorNaskah
+    ]
+      .map((item) => this.normalizeLookup(item))
+      .filter(Boolean);
+
+    if (/^\d+(?:\.0+)?$/.test(text) && (!rowNo || Number(text) === Number(rowNo))) return "";
+    if (blocked.includes(normalized)) return "";
+    return text;
+  },
+
+  nomorSuratFromRow(row, headers) {
+    const candidates = [
+      "nomor surat",
+      "nomor_surat",
+      "no surat",
+      "no_surat",
+      "nomor naskah",
+      "nomor_naskah",
+      "no naskah",
+      "no_naskah",
+      "naskah masuk nomor",
+      "naskah_masuk.nomor",
+      "naskah masuk nomor surat",
+      "naskah_masuk.nomor_surat",
+      "naskah masuk nomor naskah",
+      "naskah_masuk.nomor_naskah",
+      "tindak lanjut naskah masuk nomor",
+      "tindak_lanjut.naskah_masuk.nomor",
+      "tindak lanjut naskah masuk nomor surat",
+      "tindak_lanjut.naskah_masuk.nomor_surat",
+      "tindak lanjut naskah masuk nomor naskah",
+      "tindak_lanjut.naskah_masuk.nomor_naskah",
+      "histori naskah naskah masuk nomor",
+      "histori_naskah.naskah_masuk.nomor",
+      "histori naskah naskah masuk nomor surat",
+      "histori_naskah.naskah_masuk.nomor_surat",
+      "histori naskah naskah masuk nomor naskah",
+      "histori_naskah.naskah_masuk.nomor_naskah"
+    ];
+
+    for (const candidate of candidates) {
+      const index = this.findExactHeaderIndex(headers, [candidate]);
+      const value = this.cleanNomorSurat(index >= 0 ? this.cell(row, index) : "");
+      if (value) return value;
+    }
+
+    return "";
   },
 
   externalLinkCell(row, headers, fallbackIndex, candidates = []) {
@@ -1258,6 +1730,14 @@ const DataLoader = {
   toNumber(value) {
     const num = Number(String(value ?? "").replace(/[^\d.-]/g, ""));
     return Number.isFinite(num) ? num : 0;
+  },
+
+  toCount(value) {
+    if (value === undefined || value === null || value === "") return 0;
+    const digits = String(value).trim().replace(/[^\d]/g, "");
+    if (!digits) return 0;
+    const count = Number(digits);
+    return Number.isFinite(count) ? count : 0;
   },
 
   parseTanggalDisposisi(text) {
@@ -1352,8 +1832,10 @@ const DataLoader = {
         nama: "Administrator",
         password: ""
       },
+      config: dataset.config || {},
       meta: dataset.meta || {}
     };
+    normalized.config.processStatuses = this.getProcessStatuses(normalized.config.processStatuses || []);
     return {
       ...normalized,
       suratMasuk: this.applyLogAssignments(normalized.suratMasuk, normalized.logKoordinasi, normalized.staff)
@@ -1367,8 +1849,148 @@ const DataLoader = {
       koordinasiMasuk: [],
       staff: this.defaultStaff(),
       admin: { id: "admin", nama: "Administrator", password: "" },
+      config: {
+        processStatuses: this.getDefaultProcessStatuses()
+      },
       meta: {}
     };
+  },
+
+  getDefaultProcessStatuses() {
+    return [
+      { value: "BELUM DITERIMA", label: "BELUM DITERIMA", icon: "hourglass", tone: "danger", category: "todo", locked: true },
+      { value: "SUDAH DITERIMA", label: "SUDAH DITERIMA", icon: "checkCircle", tone: "info", category: "process", locked: true },
+      { value: "Permohonan Sedang Ditelaah", label: "Permohonan Sedang Ditelaah", icon: "search", tone: "info", category: "process", locked: true },
+      { value: "Pending - Berkas Persyaratan Belum Lengkap", label: "Pending - Berkas Persyaratan Belum Lengkap", icon: "hourglass", tone: "warning", category: "pending", locked: true },
+      { value: "Ekstern - Sedang Proses Pembuatan Kertas Kerja", label: "Ekstern - Sedang Proses Pembuatan Kertas Kerja", icon: "settings", tone: "info", category: "process", locked: true },
+      { value: "Butuh BAP - Sedang Mengatur Jadwal Visitasi Kampus", label: "Butuh BAP - Sedang Mengatur Jadwal Visitasi Kampus", icon: "calendar", tone: "info", category: "process", locked: true },
+      { value: "Proses Visitasi Kampus sesuai Jadwal", label: "Proses Visitasi Kampus sesuai Jadwal", icon: "play", tone: "info", category: "process", locked: true },
+      { value: "Penerbitan Draft Berita Acara", label: "Penerbitan Draft Berita Acara", icon: "fileText", tone: "info", category: "process", locked: true },
+      { value: "Menunggu Berita Acara di TTD Kampus", label: "Menunggu Berita Acara di TTD Kampus", icon: "hourglass", tone: "info", category: "process", locked: true },
+      { value: "Menunggu Berita Acara di TTE Kepala LLDikti", label: "Menunggu Berita Acara di TTE Kepala LLDikti", icon: "hourglass", tone: "info", category: "process", locked: true },
+      { value: "Penerbitan Draft Rekomendasi", label: "Penerbitan Draft Rekomendasi", icon: "fileText", tone: "info", category: "process", locked: true },
+      { value: "Menunggu Rekomendasi di TTE Kepala LLDikti", label: "Menunggu Rekomendasi di TTE Kepala LLDikti", icon: "hourglass", tone: "info", category: "process", locked: true },
+      { value: "Berita Acara TTE telah diteruskan ke Kampus", label: "Berita Acara TTE telah diteruskan ke Kampus", icon: "send", tone: "info", category: "process", locked: true },
+      { value: "Berita Acara & Rekomendasi TTE telah diteruskan ke Kampus", label: "Berita Acara & Rekomendasi TTE telah diteruskan ke Kampus", icon: "send", tone: "info", category: "process", locked: true },
+      { value: "Rekomendasi TTE telah diteruskan ke Kampus", label: "Rekomendasi TTE telah diteruskan ke Kampus", icon: "send", tone: "info", category: "process", locked: true },
+      { value: "Menunggu Ajuan Dokumen Final di PDDikti-Admin oleh Kampus", label: "Menunggu Ajuan Dokumen Final di PDDikti-Admin oleh Kampus", icon: "hourglass", tone: "info", category: "process", locked: true },
+      { value: "Sedang Proses Verifikasi di PDDikti-Admin", label: "Sedang Proses Verifikasi di PDDikti-Admin", icon: "play", tone: "info", category: "process", locked: true },
+      { value: "Pending - Ajuan di PDDikti-Admin Dikembalikan ke Draft", label: "Pending - Ajuan di PDDikti-Admin Dikembalikan ke Draft", icon: "hourglass", tone: "warning", category: "pending", locked: true },
+      { value: "Selesai - Ajuan di PDDikti-Admin telah Disetujui", label: "Selesai - Ajuan di PDDikti-Admin telah Disetujui", icon: "checkCircle", tone: "primary", category: "done", locked: true },
+      { value: "Selesai - Data di PDDikti-Admin telah Diperbarui", label: "Selesai - Data di PDDikti-Admin telah Diperbarui", icon: "checkCircle", tone: "primary", category: "done", locked: true }
+    ];
+  },
+
+  normalizeProcessStatus(status = {}) {
+    const value = String(status.value || status.status || status.label || "").trim();
+    const label = String(status.label || value).trim();
+    if (!value || !label) return null;
+    return {
+      value,
+      label,
+      icon: status.icon || "settings",
+      tone: status.tone || "secondary",
+      category: status.category || "",
+      locked: Boolean(status.locked)
+    };
+  },
+
+  readStoredProcessStatuses() {
+    const saved = this.readJson(this.PROCESS_STATUS_KEY);
+    return Array.isArray(saved) ? saved : [];
+  },
+
+  syncStoredProcessStatuses(statuses = []) {
+    const custom = (statuses || [])
+      .map((status) => this.normalizeProcessStatus(status))
+      .filter(Boolean)
+      .filter((status) => !status.locked);
+    this.writeJson(this.PROCESS_STATUS_KEY, custom);
+  },
+
+  getProcessStatuses(extraStatuses = null) {
+    const defaults = this.getDefaultProcessStatuses();
+    const stored = Array.isArray(extraStatuses) ? extraStatuses : this.readStoredProcessStatuses();
+    const map = new Map();
+    [...defaults, ...(stored || [])]
+      .map((status) => this.normalizeProcessStatus(status))
+      .filter(Boolean)
+      .forEach((status) => {
+        const key = this.normalizeLookup(status.value);
+        if (!key || map.has(key)) return;
+        map.set(key, {
+          ...status,
+          locked: Boolean(defaults.some((item) => this.normalizeLookup(item.value) === key))
+        });
+      });
+    return Array.from(map.values());
+  },
+
+  getCustomProcessStatuses() {
+    return this.getProcessStatuses().filter((status) => !status.locked);
+  },
+
+  saveProcessStatusesLocal(statuses = []) {
+    const custom = this.getProcessStatuses(statuses).filter((status) => !status.locked);
+    this.writeJson(this.PROCESS_STATUS_KEY, custom);
+    const data = this.getData();
+    data.config = {
+      ...(data.config || {}),
+      processStatuses: this.getProcessStatuses(custom)
+    };
+    this.cacheData(data);
+    return data.config.processStatuses;
+  },
+
+  async addProcessStatus(label, actor = "Administrator") {
+    const cleanLabel = String(label || "").replace(/\s+/g, " ").trim();
+    if (!cleanLabel) throw new Error("Nama status proses wajib diisi.");
+    const existing = this.getProcessStatuses();
+    if (existing.some((status) => this.normalizeLookup(status.value) === this.normalizeLookup(cleanLabel))) {
+      throw new Error("Status proses tersebut sudah ada.");
+    }
+
+    const next = [...existing, {
+      value: cleanLabel,
+      label: cleanLabel,
+      icon: "settings",
+      tone: "secondary",
+      locked: false,
+      createdBy: actor,
+      createdAt: new Date().toISOString()
+    }];
+
+    if (this.isAppsScriptEnabled()) {
+      try {
+        const result = await AppScriptClient.addProcessStatus(cleanLabel, actor);
+        return this.saveProcessStatusesLocal(result?.processStatuses || next);
+      } catch (error) {
+        if (!this.canFallbackFromAppsScriptError(error)) throw error;
+        console.warn("Apps Script config status failed, using local config:", error);
+      }
+    }
+
+    return this.saveProcessStatusesLocal(next);
+  },
+
+  async removeProcessStatus(value) {
+    const key = this.normalizeLookup(value);
+    const current = this.getProcessStatuses();
+    const target = current.find((status) => this.normalizeLookup(status.value) === key);
+    if (!target || target.locked) return current;
+    const next = current.filter((status) => this.normalizeLookup(status.value) !== key);
+
+    if (this.isAppsScriptEnabled()) {
+      try {
+        const result = await AppScriptClient.removeProcessStatus(value);
+        return this.saveProcessStatusesLocal(result?.processStatuses || next);
+      } catch (error) {
+        if (!this.canFallbackFromAppsScriptError(error)) throw error;
+        console.warn("Apps Script remove status failed, using local config:", error);
+      }
+    }
+
+    return this.saveProcessStatusesLocal(next);
   },
 
   defaultStaff() {
@@ -1445,10 +2067,9 @@ const DataLoader = {
   defaultWorkflowStatus(item) {
     if (
       item?.assignmentSource === "spreadsheet" &&
-      item?.assignedTo &&
-      String(item?.statusTindakLanjut || "").toUpperCase() !== "SUDAH"
+      item?.assignedTo
     ) {
-      return "Ditugaskan";
+      return "Selesai";
     }
     return String(item?.statusTindakLanjut || "").toUpperCase() === "SUDAH" ? "Selesai" : "Baru";
   },
@@ -1467,7 +2088,7 @@ const DataLoader = {
   },
 
   saveWorkflowOverrides(data) {
-    localStorage.setItem(this.WORKFLOW_KEY, JSON.stringify(this.extractWorkflow(data)));
+    this.writeJson(this.WORKFLOW_KEY, this.extractWorkflow(data));
   },
 
   readStoredData() {
@@ -1484,6 +2105,18 @@ const DataLoader = {
     }
   },
 
+  writeJson(key, value) {
+    try {
+      localStorage.setItem(key, JSON.stringify(value));
+      return true;
+    } catch (error) {
+      console.warn(`Browser storage unavailable for ${key}`, error);
+      // Do not leave an older snapshot paired with newer source metadata.
+      try { localStorage.removeItem(key); } catch (removeError) { /* Storage may be disabled. */ }
+      return false;
+    }
+  },
+
   getData() {
     if (this.data) return this.data;
     this.data = this.readStoredData() || this.emptyDataset();
@@ -1492,13 +2125,13 @@ const DataLoader = {
 
   saveData(data) {
     this.data = data;
-    localStorage.setItem(this.STORAGE_KEY, JSON.stringify(data));
+    this.writeJson(this.STORAGE_KEY, data);
     this.saveWorkflowOverrides(data);
   },
 
   cacheData(data) {
     this.data = data;
-    localStorage.setItem(this.STORAGE_KEY, JSON.stringify(data));
+    this.writeJson(this.STORAGE_KEY, data);
   },
 
   applyUpdatedSurat(surat) {
@@ -1533,6 +2166,22 @@ const DataLoader = {
   getLogKoordinasi() {
     const d = this.getData();
     return d ? d.logKoordinasi : [];
+  },
+
+  getSrikandiRemoteTotals() {
+    const dataMeta = this.getData()?.meta || {};
+    const sourceMeta = this.getSourceMeta() || {};
+    const dataTotals = dataMeta.srikandiTotals || dataMeta.remoteTotals || {};
+    const sourceTotals = sourceMeta.srikandiTotals || sourceMeta.remoteTotals || {};
+    const pickCount = (...values) => Math.max(0, ...values.map((value) => this.toCount(value)));
+
+    return {
+      ...sourceTotals,
+      ...dataTotals,
+      disposisi: pickCount(dataTotals.disposisi, sourceTotals.disposisi),
+      koordinasi: pickCount(dataTotals.koordinasi, dataTotals.koordinasiMasuk, sourceTotals.koordinasi, sourceTotals.koordinasiMasuk),
+      koordinasiMasuk: pickCount(dataTotals.koordinasiMasuk, dataTotals.koordinasi, sourceTotals.koordinasiMasuk, sourceTotals.koordinasi)
+    };
   },
 
   getStaffList() {
@@ -1705,7 +2354,8 @@ const DataLoader = {
     ];
 
     for (const [prefix, value] of candidates) {
-      const normalized = this.normalizeLookup(value);
+      const identityValue = prefix === "nomor" ? this.cleanNomorIdentity(value, item) : value;
+      const normalized = this.normalizeLookup(identityValue);
       if (normalized && normalized !== "null" && normalized !== "undefined" && normalized !== "-") {
         return `${prefix}:${normalized}`;
       }
@@ -1726,25 +2376,110 @@ const DataLoader = {
     return this.getSuratIdentity(item, { allowWeak: false });
   },
 
+  getReadState(value) {
+    if (value === true || value === 1) return true;
+    if (value === false || value === 0) return false;
+
+    if (Array.isArray(value)) {
+      const states = value.map((item) => this.getReadState(item)).filter((item) => item !== null);
+      if (states.some(Boolean)) return true;
+      if (states.length) return false;
+      return null;
+    }
+
+    if (value && typeof value === "object") {
+      const seenAt = value.read_at || value.readAt || value.seen_at || value.seenAt || value.tanggal_dilihat || value.tanggalDilihat;
+      if (String(seenAt || "").trim() && String(seenAt || "").trim() !== "-") return true;
+
+      const candidates = [
+        value.is_read,
+        value.isRead,
+        value.status_baca,
+        value.statusBaca,
+        value.kepada_status_baca,
+        value.read,
+        value.dibaca
+      ];
+      for (const candidate of candidates) {
+        const state = this.getReadState(candidate);
+        if (state !== null) return state;
+      }
+      return null;
+    }
+
+    const raw = String(value ?? "").trim();
+    if (!raw) return null;
+
+    if ((raw.startsWith("[") && raw.endsWith("]")) || (raw.startsWith("{") && raw.endsWith("}"))) {
+      try {
+        return this.getReadState(JSON.parse(raw));
+      } catch (error) {
+        // Continue with plain text checks below.
+      }
+    }
+
+    const key = this.normalizeLookup(raw);
+    if (!key) return null;
+    if (key.includes("sudah") || key.includes("terbaca") || key === "dibaca" || key === "read" || key === "true" || key === "1" || key === "ya" || key === "yes") {
+      return true;
+    }
+    if (key.includes("belum") || key.includes("tidak") || key === "unread" || key === "false" || key === "0" || key === "no") {
+      return false;
+    }
+    return null;
+  },
+
+  getItemReadState(item = {}, options = {}) {
+    const unknownAsUnread = options.unknownAsUnread !== false;
+    const recipientStates = (item.recipientDetails || [])
+      .map((recipient) => this.getReadState(recipient))
+      .filter((state) => state !== null);
+
+    if (recipientStates.some(Boolean)) return true;
+    if (recipientStates.length) return false;
+
+    const directState = this.getReadState(
+      item.statusBaca ??
+      item.status_baca ??
+      item.kepada_status_baca ??
+      item.is_read ??
+      item.isRead ??
+      item.read
+    );
+    if (directState !== null) return directState;
+
+    const seenAt = String(item.tanggalDilihat || item.readAt || item.read_at || "").trim();
+    if (seenAt && seenAt !== "-") return true;
+
+    return unknownAsUnread ? false : null;
+  },
+
   isReadStatus(value) {
-    const key = this.normalizeLookup(value);
-    if (this.isUnreadStatus(value)) return false;
-    return key.includes("sudah") || key.includes("terbaca") || key === "read" || key === "true" || key === "1";
+    return this.getReadState(value) === true;
   },
 
   isUnreadStatus(value) {
-    const key = this.normalizeLookup(value);
-    if (!key) return true;
-    return key.includes("belum") || key === "unread" || key === "false" || key === "0";
+    return this.getReadState(value) !== true;
   },
 
   isFinishedStatus(value) {
     const key = this.normalizeLookup(value);
-    return key.includes("selesai") || key.includes("sudah") || key === "done" || key === "completed";
+    if (!key || key.includes("belum selesai")) return false;
+    return key === "sudah" ||
+      key === "done" ||
+      key === "completed" ||
+      key.startsWith("selesai") ||
+      key.includes("sudah selesai") ||
+      key.includes("telah disetujui") ||
+      key.includes("telah diperbarui");
   },
 
   isProcessStatus(value) {
     const key = this.normalizeLookup(value);
+    const configured = this.getProcessStatuses().some((status) => (
+      this.normalizeLookup(status.value) === key && !this.isFinishedStatus(status.value)
+    ));
+    if (configured) return true;
     return key.includes("proses") || key.includes("pending") || key.includes("wa") || key.includes("whatsapp");
   },
 
@@ -1758,6 +2493,9 @@ const DataLoader = {
     const key = this.normalizeLookup(raw);
     if (key === "sudah") return "Selesai";
     if (key === "belum") return "Belum Selesai";
+    if (key === "ditugaskan") return "Tugas Baru";
+    if (key === "proses" || key === "diproses") return "Sedang Diproses";
+    if (key === "proses pending") return "Sedang Diproses/Pending";
     const cleaned = raw
       .replace(/\s+/g, " ")
       .replace(/^mohon\s+/i, "Mohon ")
@@ -1795,14 +2533,28 @@ const DataLoader = {
     this.getSuratMasuk().forEach(add);
     this.getKoordinasiMasuk().forEach(add);
 
-    return Object.entries(counts)
+    const items = Object.entries(counts)
       .map(([label, total]) => ({ label, total }))
-      .sort((a, b) => b.total - a.total || a.label.localeCompare(b.label))
-      .slice(0, 8);
+      .sort((a, b) => b.total - a.total || a.label.localeCompare(b.label));
+
+    if (items.length > 1) return items.slice(0, 8);
+
+    const stats = this.getStats();
+    return [
+      { label: "Belum Dikoordinasikan", total: stats.naskahSuratAktif },
+      { label: "Koordinasi Internal", total: stats.koordinasiInternal },
+      { label: "Koordinasi Lintas Kerja", total: stats.koordinasiLintasKerja },
+      { label: "Selesai", total: stats.sudahSelesai },
+      { label: "Belum Selesai", total: stats.belumSelesai },
+      { label: "Sedang Diproses/Pending", total: stats.pendingProses }
+    ].filter((item) => item.total > 0);
   },
 
   getTindakLanjutStats() {
-    const surat = this.getSuratMasuk();
+    const surat = [
+      ...this.getSuratMasuk().map((item) => ({ ...item, sourceType: "disposisi" })),
+      ...this.getKoordinasiMasuk().map((item) => ({ ...item, sourceType: "koordinasi" }))
+    ];
     const stats = {
       totalNaskah: surat.length,
       totalTindakLanjut: surat.length,
@@ -1817,33 +2569,76 @@ const DataLoader = {
     };
 
     surat.forEach((item) => {
-      const status = item.statusWorkflow || "Baru";
+      const status = item.statusWorkflow || item.status || item.statusTindakLanjut || "Baru";
       const statusKey = this.normalizeLookup(status);
-      const read = this.isReadStatus(item.statusBaca);
-      const selesai = status === "Selesai" || this.isFinishedStatus(item.statusTindakLanjut);
-      const proses = this.isProcessStatus(status);
+      const read = this.getItemReadState(item, { unknownAsUnread: false });
+      const selesai = statusKey.includes("selesai") || this.isFinishedStatus(item.statusTindakLanjut || item.status);
+      const proses = this.isProcessStatus(status) || this.isProcessStatus(item.statusTindakLanjut);
 
-      if (this.isAssignedSurat(item) || status === "Ditugaskan") stats.ditugaskan += 1;
-      if (read) stats.sudahDibaca += 1;
-      else stats.belumDibaca += 1;
+      if (this.isAssignedSurat(item) || statusKey.includes("ditugaskan") || statusKey.includes("dikoordinasikan")) stats.ditugaskan += 1;
+      if (read === true) stats.sudahDibaca += 1;
+      else if (read === false) stats.belumDibaca += 1;
       if (proses) stats.proses += 1;
       if (statusKey.includes("pending")) stats.pendingProses += 1;
-      if (status === "Dikembalikan") stats.dikembalikan += 1;
+      if (statusKey.includes("dikembalikan")) stats.dikembalikan += 1;
       if (selesai) stats.selesai += 1;
       else stats.belumSelesai += 1;
     });
 
-    const workload = this.getStaffWorkloadSummary();
-    if (workload.total > stats.totalNaskah && workload.selesai > 0) {
-      stats.totalTindakLanjut = workload.total;
-      stats.ditugaskan = workload.ditugaskan;
-      stats.proses = workload.diproses;
-      stats.pendingProses = workload.pending;
-      stats.selesai = workload.selesai;
-      stats.belumSelesai = workload.belumSelesai;
+    return stats;
+  },
+
+  getSrikandiReadStats(items = [], total = 0, remoteTotals = {}, fallbackItems = []) {
+    const targetTotal = Math.max(0, this.toCount(total) || items.length);
+    const remoteSudahDibaca = this.toCount(
+      remoteTotals.sudahDibaca ??
+      remoteTotals.sudah_dibaca ??
+      remoteTotals.read ??
+      remoteTotals.readCount
+    );
+    const remoteBelumDibaca = this.toCount(
+      remoteTotals.belumDibaca ??
+      remoteTotals.belum_dibaca ??
+      remoteTotals.unread ??
+      remoteTotals.unreadCount
+    );
+
+    if (remoteSudahDibaca || remoteBelumDibaca) {
+      const sudahDibaca = Math.min(targetTotal, remoteSudahDibaca);
+      const belumDibaca = remoteBelumDibaca
+        ? Math.min(targetTotal - sudahDibaca, remoteBelumDibaca)
+        : Math.max(0, targetTotal - sudahDibaca);
+      return {
+        sudahDibaca,
+        belumDibaca: Math.max(0, belumDibaca)
+      };
     }
 
-    return stats;
+    const countKnownReadStates = (sourceItems = []) => {
+      let sudahDibaca = 0;
+      let belumDibaca = 0;
+      sourceItems.forEach((item) => {
+        const state = this.getItemReadState(item, { unknownAsUnread: false });
+        if (state === true) sudahDibaca += 1;
+        if (state === false) belumDibaca += 1;
+      });
+      return {
+        sudahDibaca,
+        belumDibaca,
+        knownTotal: sudahDibaca + belumDibaca
+      };
+    };
+
+    const primaryStats = countKnownReadStates(items);
+    const readStats = primaryStats.knownTotal > 0
+      ? primaryStats
+      : countKnownReadStates(fallbackItems);
+    const sudahDibaca = Math.min(targetTotal, readStats.sudahDibaca);
+
+    return {
+      sudahDibaca,
+      belumDibaca: Math.min(Math.max(0, targetTotal - sudahDibaca), readStats.belumDibaca)
+    };
   },
 
   getStaffWorkloadSummary() {
@@ -1893,13 +2688,47 @@ const DataLoader = {
       key.includes("rektor");
   },
 
+  isGenericStaffRole(value) {
+    const key = this.normalizeLookup(value);
+    return !key ||
+      key === "staff" ||
+      key === "staf" ||
+      key === "staff bagian umum" ||
+      key === "staf bagian umum";
+  },
+
+  bestRecipientRole(recipient = {}, staffList = this.getStaffList()) {
+    const clean = (value) => String(value || "").replace(/\s+/g, " ").trim();
+    const name = recipient.nama || recipient.user_nama || "";
+    const staff = this.findStaffByName(staffList, name);
+    const directRole = clean(recipient.jabatan || recipient.jabatan_nama);
+    const staffRole = clean(staff && staff.jabatan);
+    const unitRole = clean(recipient.organisasi_nama);
+
+    if (!this.isGenericStaffRole(directRole)) return directRole;
+    if (!this.isGenericStaffRole(staffRole)) return staffRole;
+    if (unitRole && this.isLeadershipRole(unitRole)) return unitRole;
+    return directRole || unitRole || "Staff";
+  },
+
+  enrichRecipientRole(recipient = {}, staffList = this.getStaffList()) {
+    const staff = this.findStaffByName(staffList, recipient.nama || recipient.user_nama || "");
+    return {
+      ...recipient,
+      jabatan: this.bestRecipientRole(recipient, staffList),
+      staffId: staff?.id || recipient.staffId || ""
+    };
+  },
+
   isLeadershipRecipient(recipient = {}, staffList = this.getStaffList()) {
     const name = recipient.nama || recipient.user_nama || "";
     const staff = this.findStaffByName(staffList, name);
+    const bestRole = this.bestRecipientRole(recipient, staffList);
     const roleText = [
       recipient.jabatan,
       recipient.jabatan_nama,
       recipient.organisasi_nama,
+      bestRole,
       staff && staff.jabatan
     ].filter(Boolean).join(" ");
 
@@ -1909,18 +2738,21 @@ const DataLoader = {
   getKoordinasiLintasRecipients(log = {}) {
     const staffList = this.getStaffList();
     return this.collectLogStaffRecipients(log)
+      .map((recipient) => this.enrichRecipientRole(recipient, staffList))
       .filter((recipient) => this.isLeadershipRecipient(recipient, staffList));
   },
 
   getKoordinasiInternalRecipients(log = {}) {
     const staffList = this.getStaffList();
     return this.collectLogStaffRecipients(log)
+      .map((recipient) => this.enrichRecipientRole(recipient, staffList))
       .filter((recipient) => !this.isLeadershipRecipient(recipient, staffList));
   },
 
   getKoordinasiLogType(log = {}) {
     const staffList = this.getStaffList();
-    const recipients = this.collectLogStaffRecipients(log);
+    const recipients = this.collectLogStaffRecipients(log)
+      .map((recipient) => this.enrichRecipientRole(recipient, staffList));
     const lintasCount = recipients.filter((recipient) => this.isLeadershipRecipient(recipient, staffList)).length;
     const internalCount = Math.max(0, recipients.length - lintasCount);
     const hasInternal = internalCount > 0;
@@ -1956,16 +2788,18 @@ const DataLoader = {
 
   getNaskahSuratList() {
     const staffList = this.getStaffList();
-    return this.getUniqueSuratItems().map((item) => {
+    return this.getUniqueSuratItems().filter((item) => (
+      item.hasDisposisi || item.hasKoordinasi
+    )).map((item) => {
       const sourceLabel = item.hasDisposisi
         ? "Disposisi Masuk"
         : item.hasKoordinasi
           ? "Koordinasi Masuk"
           : "Log Koordinasi";
-      const statusFromLog = this.isFinishedStatus(item.statusTindakLanjut || item.status)
-        ? "Selesai"
-        : item.hasLog
-          ? "Dikoordinasikan"
+      const statusFromLog = item.hasLog
+        ? this.getLogWorkflowStatus(item)
+        : this.isFinishedStatus(item.statusTindakLanjut || item.status)
+          ? "Selesai"
           : item.hasKoordinasi
             ? "Koordinasi Masuk"
             : "Baru";
@@ -1974,15 +2808,32 @@ const DataLoader = {
       const namaPengirim = item.namaPengirim || pengirimParts[2] || item.dari || "";
       const institusi = item.institusi || item.asalKampus || pengirimParts[3] || "";
       const jabatanPengirim = item.jabatanPengirim || pengirimParts[4] || "";
+      const titleContext = {
+        no: item.no,
+        idRaw: item.id,
+        naskahMasukId: item.naskahMasukId,
+        nomorSurat: item.nomorSurat,
+        nomorNaskah: item.nomorNaskah
+      };
+      const perihal = this.cleanNaskahText(item.perihal, titleContext) ||
+        this.cleanNaskahText(item.hal, titleContext) ||
+        this.cleanNaskahText(item.ringkasan, titleContext) ||
+        this.cleanNaskahText(item.subject, titleContext) ||
+        "";
+      const hasDirectProcessStatus = Boolean(item.statusProses || item.status_process || item.processStatus);
+      const statusWorkflow = item.hasLog && !hasDirectProcessStatus
+        ? statusFromLog
+        : item.statusWorkflow || statusFromLog;
 
       return {
         ...item,
+        perihal,
         sourceLabel,
         isHistorical: !item.hasDisposisi,
         canAssign: Boolean(item.hasDisposisi),
         assignedTo,
         assignmentSource: item.assignmentSource || (assignedTo ? "spreadsheet" : ""),
-        statusWorkflow: item.statusWorkflow || statusFromLog,
+        statusWorkflow,
         statusTindakLanjut: item.statusTindakLanjut || item.status || "",
         statusBaca: item.statusBaca || "",
         instruksi: item.instruksi || item.pesan || item.status || "",
@@ -1993,7 +2844,7 @@ const DataLoader = {
         tanggalNaskah: item.tanggalNaskah || item.dateKey || "",
         tanggalDisposisi: item.tanggalDisposisi || item.tanggalKoordinasi || item.dateKey || "",
         tanggalDiterima: item.tanggalDiterima || item.tanggalKoordinasi || "",
-        tanggalDilihat: item.tanggalDilihat || item.tanggalKoordinasi || "",
+        tanggalDilihat: item.tanggalDilihat || "",
         catatan: Array.isArray(item.catatan) ? item.catatan : [],
         riwayat: Array.isArray(item.riwayat) ? item.riwayat : []
       };
@@ -2033,11 +2884,38 @@ const DataLoader = {
       const preferred = (priority[sourceType] || 0) > (priority[existing.sourceType] || 0)
         ? incoming
         : existing;
+      const staffNames = Array.from(new Set([
+        ...(existing.staffNames || []),
+        ...(incoming.staffNames || [])
+      ].filter(Boolean)));
+      const recipientDetails = [
+        ...(existing.recipientDetails || []),
+        ...(incoming.recipientDetails || [])
+      ];
+      const logStatus = incoming.hasLog
+        ? incoming.status || incoming.kepadaStatus || incoming.logStatus || ""
+        : existing.hasLog
+          ? existing.status || existing.kepadaStatus || existing.logStatus || ""
+          : existing.logStatus || incoming.logStatus || "";
+      const statusBaca = [preferred.statusBaca, existing.statusBaca, incoming.statusBaca]
+        .find((value) => this.getReadState(value) === true) ||
+        [preferred.statusBaca, existing.statusBaca, incoming.statusBaca]
+          .find((value) => String(value || "").trim()) ||
+        "";
 
       byKey.set(key, {
         ...preferred,
         ...mergedFlags,
-        sources
+        sources,
+        staffNames: staffNames.length ? staffNames : preferred.staffNames,
+        recipientDetails: recipientDetails.length ? recipientDetails : preferred.recipientDetails,
+        statusBaca,
+        logStatus,
+        kepadaStatus: preferred.kepadaStatus || existing.kepadaStatus || incoming.kepadaStatus || "",
+        statusProses: preferred.statusProses || existing.statusProses || incoming.statusProses || "",
+        status_process: preferred.status_process || existing.status_process || incoming.status_process || "",
+        updatedAt: preferred.updatedAt || existing.updatedAt || incoming.updatedAt || "",
+        tanggalDilihat: preferred.tanggalDilihat || existing.tanggalDilihat || incoming.tanggalDilihat || ""
       });
     });
 
@@ -2048,29 +2926,34 @@ const DataLoader = {
     const surat = this.getSuratMasuk();
     const logKoordinasi = this.getLogKoordinasi();
     const koordinasiMasuk = this.getKoordinasiMasuk();
-    const combinedItems = this.getCombinedSuratItems();
     const uniqueSurat = this.getUniqueSuratItems();
     const tindakLanjut = this.getTindakLanjutStats();
     const logBreakdown = this.getLogKoordinasiBreakdown();
-    const logKeys = new Set(
-      combinedItems
-        .filter((item) => item.sourceType === "log")
-        .map((item) => this.getStrongSuratIdentity(item))
-        .filter(Boolean)
-    );
-    const assignedKeys = new Set(
-      combinedItems
-        .filter((item) => item.sourceType === "disposisi" && (item.assignedTo || (item.staffNames || []).length))
-        .map((item) => item.suratKey)
-        .filter(Boolean)
-    );
     const totalDisposisi = surat.length;
     const totalKoordinasiMasuk = koordinasiMasuk.length;
-    const totalDataSrikandi = totalDisposisi + totalKoordinasiMasuk + logKoordinasi.length;
+    const remoteTotals = this.getSrikandiRemoteTotals();
+    const remoteDisposisi = this.toCount(remoteTotals.disposisi);
+    const remoteKoordinasi = this.toCount(remoteTotals.koordinasi || remoteTotals.koordinasiMasuk);
+    const srikandiDisposisi = remoteDisposisi || totalDisposisi;
+    const srikandiKoordinasi = remoteKoordinasi || totalKoordinasiMasuk;
+    const srikandiLogKoordinasi = logKoordinasi.length;
+    const logCompletion = this.getLogCompletionStats(logKoordinasi);
     const koordinasiMasukOnly = uniqueSurat.filter((item) => (
       item.hasKoordinasi && !item.hasDisposisi && !item.hasLog
     )).length;
     const totalSurat = uniqueSurat.length;
+    const totalDataSrikandi = srikandiDisposisi + srikandiKoordinasi;
+    const naskahAktif = Math.max(0, totalDataSrikandi - srikandiLogKoordinasi);
+    const totalNaskahSurat = Math.max(srikandiDisposisi, totalDataSrikandi - srikandiKoordinasi);
+    const bacaStats = this.getSrikandiReadStats([...surat, ...koordinasiMasuk], totalDataSrikandi, remoteTotals, logKoordinasi);
+    const logPending = logCompletion.pending + logCompletion.proses;
+    const pendingProsesDashboard = Math.min(
+      totalDataSrikandi,
+      Math.max(tindakLanjut.pendingProses || 0, tindakLanjut.proses || 0, logPending)
+    );
+    const sudahDikoordinasikanDashboard = Math.min(totalDataSrikandi, srikandiLogKoordinasi);
+    const selesaiDashboard = Math.max(0, Math.min(totalDataSrikandi, logCompletion.selesai));
+    const belumSelesaiDashboard = Math.max(0, totalDataSrikandi - selesaiDashboard);
     const logSuratTeridentifikasi = new Set(
       logKoordinasi.map((item) => this.getStrongSuratIdentity({
         ...item,
@@ -2080,60 +2963,55 @@ const DataLoader = {
     ).size;
     const logTanpaIdentitas = Math.max(0, logKoordinasi.length - logSuratTeridentifikasi);
     const baru = surat.filter((s) => s.statusWorkflow === "Baru").length;
-    const ditugaskan = tindakLanjut.ditugaskan;
-    const diproses = tindakLanjut.proses;
-    const selesai = tindakLanjut.selesai;
     const dikembalikan = tindakLanjut.dikembalikan;
-    const belumDikoordinasikan = uniqueSurat.filter((item) => (
-      item.hasDisposisi &&
-      !item.hasLog &&
-      !logKeys.has(item.suratKey) &&
-      !assignedKeys.has(item.suratKey) &&
-      !item.assignedTo &&
-      !(item.staffNames || []).length
-    )).length;
-    const sudahDikoordinasikan = Math.max(0, totalSurat - belumDikoordinasikan - koordinasiMasukOnly);
     const disposisiMasukHistoris = Math.max(0, totalSurat - koordinasiMasukOnly);
     return {
       total: totalSurat,
-      totalSurat,
+      totalSurat: totalDataSrikandi || totalSurat,
       totalSuratUnik: totalSurat,
+      totalSuratTersedia: totalSurat,
       totalDataSrikandi,
-      naskahSurat: totalSurat,
-      naskahSuratAktif: totalDisposisi,
-      disposisiMasuk: totalDisposisi,
+      naskahSurat: totalNaskahSurat,
+      naskahSuratTersedia: totalSurat,
+      naskahSuratAktif: naskahAktif,
+      disposisiMasuk: srikandiDisposisi,
       disposisiMasukAktif: totalDisposisi,
       disposisiMasukHistoris,
       suratMasuk: totalDisposisi,
-      logKoordinasi: logKoordinasi.length,
+      logKoordinasi: srikandiLogKoordinasi,
+      logKoordinasiAktif: logKoordinasi.length,
+      logSelesai: logCompletion.selesai,
+      logBelumSelesai: logCompletion.belumSelesai,
+      logPending: logCompletion.pending,
+      logDiproses: logCompletion.proses,
       koordinasiInternal: logBreakdown.internal,
       koordinasiInternalPenerima: logBreakdown.internalRecipients,
       koordinasiLintasBagian: logBreakdown.lintas,
       koordinasiLintasPenerima: logBreakdown.lintasRecipients,
       logSuratTeridentifikasi,
       logTanpaIdentitas,
-      koordinasiMasuk: totalKoordinasiMasuk,
+      koordinasiMasuk: srikandiKoordinasi,
       koordinasiMasukAktif: totalKoordinasiMasuk,
       koordinasiMasukHistoris: koordinasiMasukOnly || totalKoordinasiMasuk,
       koordinasiLintasKerja: logBreakdown.lintas,
       koordinasiMasukOnly,
       semuaData: totalDataSrikandi,
-      semuaAktivitas: totalDataSrikandi,
-      totalTindakLanjut: tindakLanjut.totalTindakLanjut || tindakLanjut.totalNaskah,
-      sudahDikoordinasikan,
-      belumDikoordinasikan,
-      belumDibaca: tindakLanjut.belumDibaca,
-      sudahDibaca: tindakLanjut.sudahDibaca,
-      belumSelesai: tindakLanjut.belumSelesai,
-      sudahSelesai: tindakLanjut.selesai,
-      pendingProses: tindakLanjut.pendingProses,
-      statusBelumDikoordinasikan: belumDikoordinasikan,
-      statusSudahDikoordinasikan: sudahDikoordinasikan,
+      semuaAktivitas: totalDisposisi + totalKoordinasiMasuk + logKoordinasi.length,
+      totalTindakLanjut: totalDataSrikandi || tindakLanjut.totalTindakLanjut || tindakLanjut.totalNaskah,
+      sudahDikoordinasikan: sudahDikoordinasikanDashboard,
+      belumDikoordinasikan: naskahAktif,
+      belumDibaca: bacaStats.belumDibaca,
+      sudahDibaca: bacaStats.sudahDibaca,
+      belumSelesai: belumSelesaiDashboard,
+      sudahSelesai: selesaiDashboard,
+      pendingProses: pendingProsesDashboard,
+      statusBelumDikoordinasikan: naskahAktif,
+      statusSudahDikoordinasikan: sudahDikoordinasikanDashboard,
       statusKoordinasiMasuk: koordinasiMasukOnly,
       baru,
-      ditugaskan,
-      diproses,
-      selesai,
+      ditugaskan: naskahAktif,
+      diproses: pendingProsesDashboard,
+      selesai: selesaiDashboard,
       dikembalikan
     };
   },
@@ -2322,47 +3200,16 @@ const DataLoader = {
   },
 
   getStatusComposition() {
-    const counts = {
-      "Belum Dibaca": 0,
-      "Sudah Dibaca": 0,
-      "Ditugaskan": 0,
-      "Proses/Pending": 0,
-      "Selesai": 0,
-      "Dikembalikan": 0
-    };
-
-    this.getSuratMasuk().forEach((item) => {
-      if (item.statusWorkflow === "Dikembalikan") {
-        counts["Dikembalikan"] += 1;
-      } else if (item.statusWorkflow === "Selesai" || this.isFinishedStatus(item.statusTindakLanjut)) {
-        counts["Selesai"] += 1;
-      } else if (this.isProcessStatus(item.statusWorkflow)) {
-        counts["Proses/Pending"] += 1;
-      } else if (this.isAssignedSurat(item)) {
-        counts["Ditugaskan"] += 1;
-      } else if (this.isReadStatus(item.statusBaca)) {
-        counts["Sudah Dibaca"] += 1;
-      } else {
-        counts["Belum Dibaca"] += 1;
-      }
-    });
-
-    return Object.entries(counts)
-      .filter(([, value]) => value > 0)
-      .map(([label, value]) => ({ label, value }));
+    return this.getTindakLanjutComposition();
   },
 
   getTindakLanjutComposition() {
-    const stats = this.getTindakLanjutStats();
+    const stats = this.getStats();
     const items = [
-      { label: "Ditugaskan", value: stats.ditugaskan },
-      { label: "Belum Dibaca", value: stats.belumDibaca },
-      { label: "Sudah Dibaca", value: stats.sudahDibaca },
-      { label: "Proses/Pending", value: stats.proses },
-      { label: "Belum Selesai", value: stats.belumSelesai },
-      { label: "Selesai", value: stats.selesai }
+      { label: "Selesai", value: stats.sudahSelesai },
+      { label: "Sedang Diproses/Pending", value: stats.pendingProses },
+      { label: "Belum Dikoordinasikan", value: stats.naskahSuratAktif }
     ];
-    if (stats.dikembalikan) items.push({ label: "Dikembalikan", value: stats.dikembalikan });
     return items.filter((item) => item.value > 0);
   },
 
@@ -2374,29 +3221,36 @@ const DataLoader = {
       .map((staff) => {
         const assigned = surat.filter((s) => s.assignedTo === staff.id && s.assignmentSource !== "spreadsheet");
         const coordinated = logs.filter((log) => this.resolveStaffIdByNames([staff], log.staffNames || []) === staff.id);
+        const logStatusKey = (log) => this.normalizeLookup(log.status);
         const selesaiLogs = coordinated.filter((log) => {
-          const status = this.normalizeLookup(log.status);
+          const status = logStatusKey(log);
           return status.includes("selesai") && !status.includes("belum");
         });
-        const prosesLogs = coordinated.filter((log) => {
-          const status = this.normalizeLookup(log.status);
-          return status.includes("proses") || status.includes("diproses");
-        });
         const pendingLogs = coordinated.filter((log) => {
-          const status = this.normalizeLookup(log.status);
-          return status.includes("pending") || status.includes("wa") || status.includes("whatsapp");
+          const status = logStatusKey(log);
+          return status.includes("pending");
         });
-        const ditugaskanLogs = coordinated.length - selesaiLogs.length - prosesLogs.length;
+        const prosesLogs = coordinated.filter((log) => {
+          const status = logStatusKey(log);
+          if (status.includes("selesai") || status.includes("pending")) return false;
+          return status.includes("proses") || status.includes("diproses") || status.includes("wa") || status.includes("whatsapp");
+        });
+        const ditugaskanLogs = coordinated.length - selesaiLogs.length - prosesLogs.length - pendingLogs.length;
         const manualSelesai = assigned.filter((s) => s.statusWorkflow === "Selesai").length;
-        const manualProses = assigned.filter((s) => this.isProcessStatus(s.statusWorkflow)).length;
+        const manualPending = assigned.filter((s) => this.normalizeLookup(s.statusWorkflow).includes("pending")).length;
+        const manualProses = assigned.filter((s) => {
+          const status = this.normalizeLookup(s.statusWorkflow);
+          if (status.includes("selesai") || status.includes("pending")) return false;
+          return status.includes("proses") || status.includes("diproses") || status.includes("wa") || status.includes("whatsapp");
+        }).length;
         const total = assigned.length + coordinated.length;
         const selesai = manualSelesai + selesaiLogs.length;
-        const diproses = manualProses + prosesLogs.length + pendingLogs.length;
+        const diproses = manualProses + prosesLogs.length;
         return {
           ...staff,
           total,
           diproses,
-          pending: assigned.filter((s) => this.normalizeLookup(s.statusWorkflow).includes("pending")).length + pendingLogs.length,
+          pending: manualPending + pendingLogs.length,
           ditugaskan: assigned.filter((s) => s.statusWorkflow === "Ditugaskan").length + Math.max(0, ditugaskanLogs),
           selesai,
           belumSelesai: Math.max(0, total - selesai)
